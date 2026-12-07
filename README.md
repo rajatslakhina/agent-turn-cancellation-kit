@@ -82,7 +82,8 @@ The last iteration of a turn stopped right after `send_invites` committed (most 
 
 ```text
 assistant  Sora Kitchen has 7:30 pm. Holding it and inviting the team.
-           tool_use toolu_2 hold_table · tool_use toolu_3 send_invites
+           tool_use toolu_2 hold_table {"venue":"Sora Kitchen"}
+           tool_use toolu_3 send_invites {"attendees":4}
 user       tool_result toolu_2: Held a table for 4 at Sora Kitchen, Friday 7:30 pm
            tool_result toolu_3: Completed before the stop took effect (it had already passed
                                 its point of no return): Calendar invite sent to 4 people
