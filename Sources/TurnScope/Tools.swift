@@ -67,8 +67,9 @@ public struct ToolContext: Sendable {
     ///   In that case the tool must not perform its effect, and the executor has already reported the call
     ///   as stopped or timed out: a side-effecting call as having no effect, an idempotent one with its retry key.
     /// - After it returns, the executor no longer cancels this call: a stop or deadline waits for it to finish,
-    ///   up to the post-commit grace period. The call is then reported as `.completedAfterStop`, or as `.failed`
-    ///   with its retry key if the tool throws, or as `.outcomeUnknown` if it has not finished in time.
+    ///   up to the post-commit grace period. The call is then reported as `.completedAfterStop` after a stop
+    ///   (`.succeeded` if only the deadline passed), or as `.failed` with its retry key if the tool throws, or as
+    ///   `.outcomeUnknown` if it has not finished in time.
     ///
     /// Calling it more than once is harmless. Every tool class may call it; `.sideEffecting` tools must.
     public func commit() throws { try gate.commit() }

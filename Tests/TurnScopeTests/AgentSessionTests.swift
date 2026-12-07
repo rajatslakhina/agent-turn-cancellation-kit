@@ -110,6 +110,7 @@ final class AgentSessionTests: XCTestCase {
         let handle = try await session.send("hi")
         let first = await session.stop(handle.id)
         let second = await session.stop(handle.id)
+        await session.close()  // a third request, with a different reason, must not overwrite the first
         XCTAssertTrue(first)
         XCTAssertFalse(second)
         let outcome = await handle.outcome
