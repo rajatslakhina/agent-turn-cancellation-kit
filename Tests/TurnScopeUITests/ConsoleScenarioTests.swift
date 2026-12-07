@@ -91,6 +91,8 @@ final class ConsoleScenarioTests: XCTestCase {
         let model = await run(ConsoleOptions(slowSearch: true), until: finished(1))
         XCTAssertEqual(tool(DemoScenario.searchTool, in: model.turns.first)?.outcome, .timedOut(idempotencyKey: nil))
         XCTAssertEqual(model.turns.first?.outcome, .completed)
+        guard case .text(_, let reply)? = model.turns.first?.items.dropFirst(2).first else { return XCTFail("no reply") }
+        XCTAssertTrue(reply.hasPrefix("The search timed out"), "the scripted model reads the timed-out result: \(reply)")
     }
 
     /// A 20 ms grace is shorter than the invite's 1.5 s send, so the stop gives up waiting: the outcome is

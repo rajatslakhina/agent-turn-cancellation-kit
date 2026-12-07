@@ -101,7 +101,12 @@ public enum DemoScenario {
                         .text("near the office first."), beat,
                         .toolUse(ToolCall(id: ids.next(), name: searchTool, input: #"{"party":4,"day":"Friday"}"#))]
             case 1:
-                return [.text("Sora Kitchen has 7:30 pm. "), beat, .text("Holding it and inviting the team."), beat,
+                // Read the search result the way a model would: a timed-out search found nothing.
+                let searchFailed = request.latestToolResult(named: searchTool)?.hasPrefix("Cancelled") == true
+                let opener = searchFailed
+                    ? "The search timed out, so I'll try the team's usual spot, Sora Kitchen, at 7:30 pm. "
+                    : "Sora Kitchen has 7:30 pm. "
+                return [.text(opener), beat, .text("Holding it and inviting the team."), beat,
                         .toolUse(ToolCall(id: ids.next(), name: holdTool, input: #"{"venue":"Sora Kitchen"}"#)),
                         .toolUse(ToolCall(id: ids.next(), name: inviteTool, input: #"{"attendees":4}"#))]
             default:

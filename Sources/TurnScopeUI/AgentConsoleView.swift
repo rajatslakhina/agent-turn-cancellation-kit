@@ -124,20 +124,21 @@ private struct LedgerCard: View {
     let model: AgentConsoleModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("What really happened").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            HStack(spacing: 16) {
-                Label("Invites sent: \(model.invitesSent)", systemImage: "envelope")
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 14) {
+                Label("Invites actually sent: \(model.invitesSent)", systemImage: "envelope")
                 Label("Tables held: \(model.tablesHeld)", systemImage: "fork.knife")
             }
-            .font(.subheadline.monospacedDigit())
+            .font(.footnote.weight(.medium).monospacedDigit())
             Text("Session \(model.isRunning ? "running a turn" : "idle") · \(model.turns.count) turn(s) · \(model.completedAfterAStop) completed after a Stop")
-                .font(.caption)
+                .font(.caption2)
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .combine)
     }
 }
 
