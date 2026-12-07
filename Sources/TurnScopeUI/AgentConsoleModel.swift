@@ -126,7 +126,6 @@ public final class AgentConsoleModel {
         turns.append(TurnViewState(id: handle.id, prompt: prompt))
         runningTurn = handle.id
         var deltas = 0
-        var streaming = false  // live hint only; the final cut-off flag comes from the transcript (`reconcile`)
 
         for await event in handle.events {
             guard let index = turns.lastIndex(where: { $0.id == handle.id }) else { continue }
@@ -135,11 +134,9 @@ public final class AgentConsoleModel {
                 break
             case .textDelta(let delta):
                 appendText(delta, toTurn: index)
-                streaming = true
                 deltas += 1
                 if options.autoStop == .duringStream, deltas == 3 { autoStopOnce(handle.id) }
             case .toolStarted(let call, let effect):
-                streaming = false
                 turns[index].items.append(.tool(ToolRowState(id: call.id, name: call.name, effect: effect)))
                 switch (options.autoStop, call.name) {
                 case (.beforeCommit, DemoScenario.inviteTool),  // inside its 1.2 s preparation window
@@ -153,7 +150,6 @@ public final class AgentConsoleModel {
                 updateTool(call.id, inTurn: index) { $0.committed = true }
                 if options.autoStop == .afterCommit, call.name == DemoScenario.inviteTool { autoStopOnce(handle.id) }
             case .toolFinished(let call, let outcome):
-                streaming = false
                 if !turns[index].items.contains(where: { $0.id == "tool-\(call.id)" }) {
                     // An unknown tool finishes without starting.
                     turns[index].items.append(.tool(ToolRowState(id: call.id, name: call.name, effect: nil)))
@@ -166,7 +162,6 @@ public final class AgentConsoleModel {
             }
             refreshLedger()
         }
-        _ = streaming
 
         if runningTurn == handle.id { runningTurn = nil }
         await refreshRequest()

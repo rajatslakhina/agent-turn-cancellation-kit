@@ -77,8 +77,9 @@ public struct Transcript: Sendable, Codable, Equatable {
     }
 
     /// Keys still open for a retry, mapped to the tool each was issued for. A key opens when a result hands it
-    /// to the model (an uncertain outcome) and closes once a call that used it ends with a definite one, so a
-    /// later, different request can't reuse a key whose retry already succeeded.
+    /// to the model (an uncertain outcome) and closes once a call that used it is known to have taken effect,
+    /// so a later, different request can't reuse a key whose retry already succeeded. A retry that provably did
+    /// nothing leaves the key open: the original write is still uncertain.
     var retryableKeys: [String: String] { Self.retryableKeys(in: turns) }
 
     static func retryableKeys(in turns: [TurnRecord]) -> [String: String] {
@@ -89,7 +90,7 @@ public struct Transcript: Sendable, Codable, Equatable {
                     guard let key = iteration.dispatched[call.id], let outcome = iteration.results[call.id] else { continue }
                     if iteration.handsOutRetryKey(for: call) {
                         keys[key] = call.name
-                    } else if outcome.isDefinite {
+                    } else if outcome.effectHappened {
                         keys[key] = nil
                     }
                 }
@@ -162,14 +163,12 @@ public struct IterationRecord: Sendable, Codable, Equatable {
     }
 
     /// Whether this call's result handed the model an idempotency key for a retry: an outcome that carries
-    /// its key, a failure after commit or of an idempotent write (whose text carries the key), or a writing
-    /// call recovered after the app was terminated mid-call.
+    /// its key, a failure whose text ends with the retry instruction for its key (after commit, an idempotent
+    /// tool's error, a side-effecting contract violation), or a writing call recovered after app termination.
     func handsOutRetryKey(for call: ToolCall) -> Bool {
         guard let key = dispatched[call.id], let outcome = results[call.id] else { return false }
         if outcome.retryKey == key { return true }
-        if case .failed = outcome, committed.contains(call.id) || dispatchedEffects[call.id] == .idempotent {
-            return true
-        }
+        if case .failed(let message) = outcome, message.hasSuffix(IdempotencyKey.retryInstruction(key)) { return true }
         return wasRunningWrite(call)
     }
 

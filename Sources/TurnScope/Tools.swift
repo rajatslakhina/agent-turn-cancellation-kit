@@ -55,7 +55,7 @@ public struct ToolContext: Sendable {
     /// passes the original key back as `"idempotency_key"` in the tool input (every "may have reached the
     /// server" `tool_result` tells it to), and the retry gets the *same* key. An echoed key is accepted only
     /// if this session issued it to an earlier call of the same tool whose outcome was uncertain, and no call
-    /// using it has since ended with a definite outcome; otherwise the call gets a fresh key. Tools that want
+    /// using it is yet known to have taken effect; otherwise the call gets a fresh key. Tools that want
     /// deduplicated retries should declare an optional `idempotency_key` string in their input schema.
     public let idempotencyKey: String
     let gate: CommitGate
@@ -94,8 +94,11 @@ enum IdempotencyKey {
 
     /// The sentence that tells the model how to retry without duplicating the write.
     static func retryInstruction(_ key: String) -> String {
-        #"To retry safely, call the tool again with "\#(inputField)": "\#(key)" in its input."#
+        retryInstructionPrefix + #""\#(inputField)": "\#(key)" in its input."#
     }
+
+    static let retryInstructionPrefix = "To retry safely, call the tool again with "
+
 }
 
 /// The linearization point between "the tool is about to do something irreversible" and
@@ -202,11 +205,11 @@ public enum ToolOutcome: Sendable, Codable, Equatable {
         }
     }
 
-    /// Whether the effect is settled: it happened (`succeeded`, `completedAfterStop`) or provably didn't.
-    /// `failed` is not definite: a tool can fail after a partial write.
-    var isDefinite: Bool {
+    /// Whether this call's effect is known to have happened. Only that closes a retry key: a retry that
+    /// provably did nothing (stopped before commit, say) says nothing about the original uncertain write.
+    var effectHappened: Bool {
         switch self {
-        case .succeeded, .completedAfterStop, .abandonedBeforeCommit, .discarded, .timedOut(nil): return true
+        case .succeeded, .completedAfterStop: return true
         default: return false
         }
     }
@@ -229,7 +232,8 @@ public enum ToolOutcome: Sendable, Codable, Equatable {
     }
 
     /// The same outcome with any tool-produced text cut to `limit` characters, so a tool cannot grow the
-    /// transcript (and every later request) without bound.
+    /// transcript (and every later request) without bound. A trailing retry instruction is library text, not
+    /// tool text: it is kept whole after the cut, so the model always receives the key it is told about.
     func truncated(to limit: Int) -> ToolOutcome {
         func cut(_ text: String) -> String {
             guard text.count > limit else { return text }
@@ -238,7 +242,11 @@ public enum ToolOutcome: Sendable, Codable, Equatable {
         switch self {
         case .succeeded(let output): return .succeeded(cut(output))
         case .completedAfterStop(let output): return .completedAfterStop(cut(output))
-        case .failed(let message): return .failed(cut(message))
+        case .failed(let message):
+            guard let instruction = message.range(of: IdempotencyKey.retryInstructionPrefix, options: .backwards) else {
+                return .failed(cut(message))
+            }
+            return .failed(cut(String(message[..<instruction.lowerBound])) + String(message[instruction.lowerBound...]))
         default: return self
         }
     }

@@ -70,7 +70,7 @@ Every tool declares a `ToolEffect`. Side-effecting tools must call `context.comm
 
 `commit()` and the stop's `close()` run under the same `Mutex`, so exactly one wins. When the stop wins, the executor returns **immediately** rather than waiting for a slow tool to notice cancellation, because the gate guarantees the tool can no longer start its effect. When the commit wins, the turn waits for the tool (bounded), and the transcript records that the effect happened.
 
-**Retries can be deduplicated.** Every result that leaves an effect uncertain gives the model the call's idempotency key: interrupted or timed-out idempotent calls, `.outcomeUnknown`, a tool error after commit, an idempotent tool's error, and writes that were running when the app was terminated. Each one tells the model to pass the key back as `"idempotency_key"` in the retry's input. `ToolContext.idempotencyKey` then returns the *original* key, so a backend that deduplicates by key applies the write once. An echoed key is accepted only if this session issued it to an earlier call **of the same tool** whose outcome was uncertain; anything else gets a fresh key, so a confused or prompt-injected model can't make a new write look like a duplicate of an unrelated one. For this to work, a tool must declare an optional `idempotency_key` string in the input schema it gives the model, and its backend must deduplicate on it.
+**Retries can be deduplicated.** Every result that leaves an effect uncertain gives the model the call's idempotency key: interrupted or timed-out idempotent calls, `.outcomeUnknown`, a tool error after commit, an idempotent tool's error, a side-effecting tool that returned without committing (its effect was unguarded), and writes that were running when the app was terminated. The instruction is library text, so it survives tool-output truncation. Each one tells the model to pass the key back as `"idempotency_key"` in the retry's input. `ToolContext.idempotencyKey` then returns the *original* key, so a backend that deduplicates by key applies the write once. An echoed key is accepted only if this session issued it to an earlier call **of the same tool** whose outcome was uncertain; anything else gets a fresh key, so a confused or prompt-injected model can't make a new write look like a duplicate of an unrelated one. For this to work, a tool must declare an optional `idempotency_key` string in the input schema it gives the model, and its backend must deduplicate on it.
 
 **Failures are described truthfully, too.** Only an error's type reaches the model unless a tool overrides `describe(_:)`. If the turn fails mid-response, the partial text is sent with "[Response failed before it finished.]".
 
@@ -174,21 +174,22 @@ struct MessagesClient: ModelClient {
 - **Checkpoints are only as durable as your store.** Each checkpoint is submitted at its moment but saved asynchronously. If the process dies before the store writes the commit checkpoint, the last saved one shows the call as merely running, which is why recovery tells the model to check for a write with the call's key before retrying a running side-effecting call, and never says it had no effect. Only an in-memory store ships.
 - **Tools in one response run sequentially**, in the order the model requested them.
 - **No real network client ships here.** `ModelClient` is the seam; the package includes `ScriptedModel` only. `WireFormat` mirrors the Messages API's block shapes and its tool-result rules; it does not serialize JSON or check the rest of the API's schema.
+- **Retry keys and attention cover retained turns only.** Open keys and `effectsNeedingAttention` are computed from the turns the transcript keeps (`maxRetainedTurns`, 50 by default). Once an uncertain write's turn is dropped, a retry gets a fresh key and the call leaves the attention list, so read the list before older turns age out.
 - **Redaction is a default, not a guarantee.** A tool that overrides `describe(_:)` decides what the model sees of its errors. A model-stream error's full description is persisted in `TurnOutcome.failed` (it is never sent to the model), so treat the stored transcript as sensitive.
-- **Idempotency is only as good as the backend.** The library hands the same key to a retry; deduplication happens only if the tool sends the key and its backend honours it. A model that echoes an eligible key for the same tool but a genuinely *different* request (another table, another recipient) would get that request deduplicated away. A key is accepted only while it is open: from the result that handed it out until a call that used it ends with a definite outcome. That makes such a mix-up unlikely, but keys are not bound to the request's content.
+- **Idempotency is only as good as the backend.** The library hands the same key to a retry; deduplication happens only if the tool sends the key and its backend honours it. A model that echoes an eligible key for the same tool but a genuinely *different* request (another table, another recipient) would get that request deduplicated away. A key is accepted only while it is open: from the result that handed it out until a call that used it is known to have taken effect. A retry that provably did nothing leaves the key open. That makes such a mix-up unlikely, but keys are not bound to the request's content.
 - **Bounded, with defaults:** per response at most 100,000 characters (text plus each tool call's id, name and input) and 16 tool calls; 8 responses per turn; tool output cut to 20,000 characters; 50 retained turns; a 120 s turn deadline; a 2 s post-commit grace. Every setting is clamped to a stated range (see `AgentSession.Configuration`).
 - **Toolchains:** built and tested with Xcode 27.2 / Swift 6.4.2 locally, and with the default Xcode of GitHub's `macos-26` runner in CI. Older toolchains are untested.
 
 ## Tests that would fail against a broken implementation
 
-`swift test` runs 98 XCTest tests: 85 in `TurnScopeTests` and 13 in `TurnScopeUITests`. The claims above rest on these:
+`swift test` runs 100 XCTest tests: 87 in `TurnScopeTests` and 13 in `TurnScopeUITests`. The claims above rest on these:
 
 - **Stop then send again.** `testStoppingATurnLeavesTheSessionAndTheCallerUsableForTheNextTurn` stops turn 1 and sends turn 2. `testTheSameCheckFailsForASessionThatStopsByCancellingItsOwnLoop` runs the same check against a deliberately broken session that cancels its own loop task, and asserts that it fails.
 - **The validator catches the bug.** `testValidatorCatchesTheNaiveStopThatDropsUnfinishedToolCalls` removes one synthesized `tool_result` and asserts that the validator reports it.
 - **Real effects, not reported outcomes.** The stop-before-commit and stop-after-commit executor tests count the effects that actually happened.
 - **The stop-vs-commit race.** `testRacingStopAgainstCommitAlwaysReportsWhatReallyHappened` holds the tool at its commit point and releases it at the same moment as the stop, 200 times, alternating the order. It asserts that every reported outcome matches the effect count, and that both orders actually occurred.
 - **First stop reason wins.** `testFirstStopReasonWinsOverADeadlineThatFiresLater` keeps the turn alive so the deadline really fires after Stop. A last-writer-wins flag would fail it.
-- **Retries reuse the key, and only when they should.** `testRetryThatEchoesTheIdempotencyKeyReachesTheToolWithTheSameKey`, `testEchoedKeyIsIgnoredForADifferentToolOrASettledCall`, and `testRetryKeyClosesOnceTheRetrySucceeds`.
+- **Retries reuse the key, and only when they should.** `testRetryThatEchoesTheIdempotencyKeyReachesTheToolWithTheSameKey`, `testEchoedKeyIsIgnoredForADifferentToolOrAKeyNeverIssuedForRetry`, `testRetryKeyClosesOnceTheRetrySucceeds`, `testRetryThatProvablyDidNothingLeavesTheKeyOpen`, and `testRetryInstructionSurvivesOutputTruncation`.
 - **Crash recovery, through a real session.** `testCheckpointAtCommitRecoversAsOutcomeUnknownAfterTheAppIsTerminated` restores from the checkpoint taken at the commit moment. `testCheckpointAtDispatchRecoversAnInFlightIdempotentCallWithItsKey` restores while an idempotent call is still running, then retries it with the recovered key. `testRunningSideEffectAtTerminationIsRecoveredCautiouslyAndNeedsAttention` does the same for a side effect that was still preparing, restoring through `AgentSession(restoring:)` and retrying with the recovered key. `testWriteThatFailsAfterCommitHandsOutItsKeyAndNeedsAttention` covers a send that went out and then threw. `testCheckpointWrittenByV2_0_1StillRestores` decodes a checkpoint produced by v2.0.1's code.
 - **No secrets in tool results, and truthful stop reasons.** `testModelStreamErrorTextNeverReachesTheModel` and `testDeadlineStopIsDescribedAsTheTimeLimitNotTheUser`.
 - **Checkpoint ordering.** `testCheckpointWriterDropsASnapshotOlderThanOneAlreadyAccepted`.
@@ -198,13 +199,13 @@ struct MessagesClient: ModelClient {
 
 ## Verification
 
-What was verified for v2.1.2, and how:
+What was verified for v2.1.3, and how:
 
 - **Locally** (Xcode 27.2, Swift 6.4.2, macOS 27.2):
   - `rm -rf .build && swift build -Xswiftc -warnings-as-errors`: 0 warnings, 0 errors.
-  - `swift test -Xswiftc -warnings-as-errors`: 98 tests, 0 failures, three consecutive runs.
+  - `swift test -Xswiftc -warnings-as-errors`: 100 tests, 0 failures, three consecutive runs.
   - `xcodebuild -scheme TurnScope-Package -destination 'generic/platform=iOS Simulator' build`: succeeded.
-- **Mutation checks.** These were run on scratch copies and not shipped. Dropping the synthesized `tool_result`s, treating every stop as pre-commit, and removing `SystemTurnClock`'s clamp each make tests fail or crash.
+- **Mutation checks.** These were run on scratch copies and not shipped. Dropping the synthesized `tool_result`s, treating every stop as pre-commit, removing `SystemTurnClock`'s clamp, and letting a no-effect retry close a key each make tests fail or crash.
 - **CI** (the badge above; history on the Actions tab). On every push to `main`, the `macos-26` runner runs `swift build` and `swift test` with warnings as errors, and builds the package for the generic iOS Simulator destination.
 - **Simulator.** The [demo app](https://github.com/rajatslakhina/agent-turn-cancellation-demo-app), built against this release from GitHub, was launched on an iPhone 17 / iOS 27.2 Simulator once per scenario and screenshotted. The demo README lists exactly which scenarios ran.
 
@@ -213,7 +214,7 @@ What was verified for v2.1.2, and how:
 Swift 6 language mode (`swift-tools-version: 6.0`), iOS 18+ / macOS 15+ (for `Synchronization.Mutex`).
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/agent-turn-cancellation-kit.git", from: "2.1.2")
+.package(url: "https://github.com/rajatslakhina/agent-turn-cancellation-kit.git", from: "2.1.3")
 ```
 
 ## License

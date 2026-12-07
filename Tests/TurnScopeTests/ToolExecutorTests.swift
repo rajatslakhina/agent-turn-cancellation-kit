@@ -200,6 +200,8 @@ final class ToolExecutorTests: XCTestCase {
         let outcome = await start(tool).value
         guard case .failed(let message) = outcome else { return XCTFail("expected .failed, got \(outcome)") }
         XCTAssertTrue(message.contains("contract violation"), message)
+        XCTAssertTrue(message.hasSuffix(#""idempotency_key": "s/1/toolu_1" in its input."#),
+                      "an unguarded effect is uncertain, so the model gets the key: \(message)")
     }
 
     func testToolErrorAfterCommitSaysTheEffectMayBePartial() async {

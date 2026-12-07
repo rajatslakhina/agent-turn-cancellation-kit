@@ -634,7 +634,7 @@ final class AgentSessionTests: XCTestCase {
             toolUseID: "a", content: "Cancelled: the turn reached its time limit. This read-only tool had no effect.", isError: true)])
     }
 
-    func testEchoedKeyIsIgnoredForADifferentToolOrASettledCall() async throws {
+    func testEchoedKeyIsIgnoredForADifferentToolOrAKeyNeverIssuedForRetry() async throws {
         let keys = Mutex<[String]>([])
         let started = TestSignal()
         let model = ClosureModel { request, continuation in
@@ -669,8 +669,8 @@ final class AgentSessionTests: XCTestCase {
         await session.stop(first.id)
         _ = await first.outcome
         _ = await (try await session.send("send")).outcome     // echoes hold's key on a different tool
-        _ = await (try await session.send("read")).outcome     // settles normally: its key is never retryable
-        _ = await (try await session.send("reread")).outcome   // echoes a settled call's key
+        _ = await (try await session.send("read")).outcome     // succeeds: its key is never handed out for retry
+        _ = await (try await session.send("reread")).outcome   // echoes a key that was never issued for retry
         XCTAssertEqual(keys.withLock { $0 }, ["s/1/toolu_1", "s/2/toolu_2", "s/3/toolu_3", "s/4/toolu_4"])
     }
 
@@ -844,6 +844,70 @@ final class AgentSessionTests: XCTestCase {
         XCTAssertEqual(keys.withLock { $0 }, ["s/1/t1", "s/1/t1"])
         let after = await session.transcript.effectsNeedingAttention.map(\.call.id)
         XCTAssertEqual(after, ["t1"], "the original call still needs reconciling; the successful retry does not")
+    }
+
+    /// The send committed and then threw (key open). A retry with the key is stopped before it commits, so it
+    /// provably did nothing, and the original send is still uncertain. A third retry must still get the key.
+    func testRetryThatProvablyDidNothingLeavesTheKeyOpen() async throws {
+        struct Dropped: Error {}
+        let keys = Mutex<[String]>([])
+        let retryPreparing = TestSignal()
+        let model = ClosureModel { request, continuation in
+            guard request.iterationIndex == 0 else { return }
+            let echo = #"{"idempotency_key":"s/1/t1"}"#
+            switch request.latestPrompt {
+            case "send": continuation.yield(.toolUse(ToolCall(id: "t1", name: "send")))
+            case "retry": continuation.yield(.toolUse(ToolCall(id: "t2", name: "send", input: echo)))
+            default: continuation.yield(.toolUse(ToolCall(id: "t3", name: "send", input: echo)))
+            }
+        }
+        let send = ClosureTool(name: "send", effect: .sideEffecting) { call, context in
+            keys.withLock { $0.append(context.idempotencyKey) }
+            if call.id == "t2" {
+                retryPreparing.fire()
+                try await TestSignal().wait()      // stopped here, before commit
+            }
+            try context.commit()
+            if call.id == "t1" { throw Dropped() }
+            return "sent"
+        }
+        let session = session(model, tools: [send])
+        _ = await (try await session.send("send")).outcome
+        let retry = try await session.send("retry")
+        await eventually { retryPreparing.isFired }
+        await session.stop(retry.id)
+        _ = await retry.outcome
+        let abandoned = await session.transcript.turns.last?.iterations.first?.results["t2"]
+        XCTAssertEqual(abandoned, .abandonedBeforeCommit)
+        _ = await (try await session.send("third")).outcome
+        XCTAssertEqual(keys.withLock { $0 }, ["s/1/t1", "s/1/t1", "s/1/t1"])
+    }
+
+    /// Even with a tiny output limit, the model must receive the key that the bookkeeping says it was given.
+    func testRetryInstructionSurvivesOutputTruncation() async throws {
+        struct Verbose: AgentTool {
+            let name = "send"
+            let effect = ToolEffect.sideEffecting
+            let deadline = Duration.seconds(5)
+            struct Dropped: Error {}
+            func run(_ call: ToolCall, context: ToolContext) async throws -> String {
+                try context.commit()
+                throw Dropped()
+            }
+            func describe(_ error: any Error) -> String { String(repeating: "v", count: 5_000) }
+        }
+        let model = ClosureModel { request, continuation in
+            if request.iterationIndex == 0 { continuation.yield(.toolUse(ToolCall(id: "t1", name: "send"))) }
+        }
+        let session = session(model, tools: [Verbose()]) { $0.maxToolResultCharacters = 100 }
+        _ = await (try await session.send("x")).outcome
+        let transcript = await session.transcript
+        guard case .failed(let message)? = transcript.turns.first?.iterations.first?.results["t1"] else {
+            return XCTFail("expected .failed")
+        }
+        XCTAssertTrue(message.hasSuffix(#"To retry safely, call the tool again with "idempotency_key": "s/1/t1" in its input."#), message)
+        XCTAssertTrue(message.contains("[truncated"), "the tool's description was cut")
+        XCTAssertEqual(transcript.retryableKeys, ["s/1/t1": "send"])
     }
 
     func testReusedToolUseIDIsQuotedAtMost64Characters() async throws {

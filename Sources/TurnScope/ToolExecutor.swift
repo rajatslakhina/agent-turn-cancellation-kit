@@ -147,7 +147,8 @@ struct ToolExecutor: Sendable {
             }
             if tool.effect == .sideEffecting {
                 // A side-effecting tool that never committed may have performed its effect unguarded.
-                return .failed("contract violation: side-effecting tool returned without calling commit()")
+                return .failed("contract violation: side-effecting tool returned without calling commit(), "
+                    + "so its effect is uncertain. " + IdempotencyKey.retryInstruction(idempotencyKey))
             }
             return .succeeded(output)
         case .failure(let error):
