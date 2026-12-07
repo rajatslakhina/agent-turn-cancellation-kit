@@ -34,7 +34,9 @@ public struct DemoTool: AgentTool {
     public func run(_ call: ToolCall, context: ToolContext) async throws -> String {
         try await clock.sleep(for: beforeCommit)
         if effect == .sideEffecting {
-            try context.commit()  // throws if the turn was stopped first: the invite is then never sent
+            // A stop during preparation usually cancels the sleep above, so this line is never reached. If the
+            // stop lands between the sleep and here, commit() throws instead. Either way the invite isn't sent.
+            try context.commit()
         }
         // After commit the executor no longer cancels this task, so this sleep runs to completion.
         if afterCommit > .zero { try await clock.sleep(for: afterCommit) }

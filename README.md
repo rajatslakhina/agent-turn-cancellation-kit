@@ -44,7 +44,7 @@ sequenceDiagram
     else already committed
         G-->>X: refused: let it finish
         B-->>X: result (or grace period elapses)
-        X-->>T: .completedAfterStop / .outcomeUnknown
+        X-->>T: .completedAfterStop / .failed (after commit, with key) / .outcomeUnknown
     end
     T->>S: finish(record): a tool_result for every tool_use
     S-->>St: checkpoint (never blocks the next turn)
@@ -66,9 +66,9 @@ Every tool declares a `ToolEffect`. Side-effecting tools must call `context.comm
 |---|---|---|---|
 | `.pure` | Cancelled, result discarded | (pure tools don't commit) | "This read-only tool had no effect." |
 | `.idempotent` | Cancelled | (idempotent tools needn't commit) | "The request may have reached the server. To retry safely, call the tool again with `"idempotency_key": "…"` in its input." |
-| `.sideEffecting` | Gate closed, `commit()` throws, so the effect provably never starts | Allowed to finish (up to `postCommitGrace`) | "Completed before the stop took effect", or if it never reports back, "Unknown: … Check whether it happened before retrying…" |
+| `.sideEffecting` | Gate closed and the tool cancelled; `commit()` would throw, so the effect provably never starts | Allowed to finish (up to `postCommitGrace`) | "Completed before the stop took effect"; if it throws, "Error: failed after its point of no return…" with the key; if it never reports back, "Unknown: … Check whether it happened before retrying…" |
 
-`commit()` and the stop's `close()` run under the same `Mutex`, so exactly one wins. When the stop wins, the executor returns **immediately** rather than waiting for a slow tool to notice cancellation, because the gate guarantees the tool can no longer start its effect. When the commit wins, the turn waits for the tool, at most `postCommitGrace`, and the transcript records `.completedAfterStop`, or `.outcomeUnknown` if the tool hasn't reported back by then.
+`commit()` and the stop's `close()` run under the same `Mutex`, so exactly one wins. When the stop wins, the executor returns **immediately** rather than waiting for a slow tool to notice cancellation, because the gate guarantees the tool can no longer start its effect. When the commit wins, the turn waits for the tool, at most `postCommitGrace`. The transcript then records `.completedAfterStop`, or `.failed` with the retry key if the tool throws after committing, or `.outcomeUnknown` if it hasn't reported back by then.
 
 **Retries can be deduplicated.** Every result that leaves an effect uncertain gives the model the call's idempotency key: interrupted or timed-out idempotent calls, `.outcomeUnknown`, a tool error after commit, an idempotent tool's error, a side-effecting tool that returned without committing (its effect was unguarded), and writes that were running when the app was terminated. The instruction is library text, so it survives tool-output truncation. Each one tells the model to pass the key back as `"idempotency_key"` in the retry's input. `ToolContext.idempotencyKey` then returns the *original* key, so a backend that deduplicates by key applies the write once. An echoed key is accepted only if this session issued it to an earlier call **of the same tool** whose outcome was uncertain; anything else gets a fresh key, so a confused or prompt-injected model can't make a new write look like a duplicate of an unrelated one. For this to work, a tool must declare an optional `idempotency_key` string in the input schema it gives the model, and its backend must deduplicate on it.
 
@@ -200,7 +200,7 @@ struct MessagesClient: ModelClient {
 
 ## Verification
 
-What was verified for v2.1.4, and how:
+What was verified for v2.1.5, and how:
 
 - **Locally** (Xcode 27.2, Swift 6.4.2, macOS 27.2):
   - `rm -rf .build && swift build -Xswiftc -warnings-as-errors`: 0 warnings, 0 errors.
@@ -215,7 +215,7 @@ What was verified for v2.1.4, and how:
 Swift 6 language mode (`swift-tools-version: 6.0`), iOS 18+ / macOS 15+ (for `Synchronization.Mutex`).
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/agent-turn-cancellation-kit.git", from: "2.1.4")
+.package(url: "https://github.com/rajatslakhina/agent-turn-cancellation-kit.git", from: "2.1.5")
 ```
 
 ## License

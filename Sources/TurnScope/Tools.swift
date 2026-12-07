@@ -63,8 +63,8 @@ public struct ToolContext: Sendable {
     /// Marks the point of no return. Call it immediately before the irreversible step.
     ///
     /// - Throws: `CancellationError` if the turn was stopped, or the tool's deadline passed, first.
-    ///   In that case the tool must not perform its effect, and the executor has already reported the
-    ///   call as stopped (for a side-effecting tool, as having no effect).
+    ///   In that case the tool must not perform its effect, and the executor has already reported the call
+    ///   as stopped or timed out: a side-effecting call as having no effect, an idempotent one with its retry key.
     /// - After it returns, the executor no longer cancels this call: a stop waits for it to finish
     ///   (up to the post-commit grace period) and reports `.completedAfterStop`.
     ///
