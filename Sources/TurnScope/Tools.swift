@@ -33,7 +33,8 @@ public protocol AgentTool: Sendable {
     var effect: ToolEffect { get }
     /// How long the call may run before its point of no return. A tool that has not committed by
     /// then is cancelled and reported as `.timedOut`. A tool that has committed gets
-    /// `AgentSession.Configuration.postCommitGrace` more, then is reported as `.outcomeUnknown`.
+    /// `AgentSession.Configuration.postCommitGrace` more to finish; if it hasn't by then, it is reported as
+    /// `.outcomeUnknown`.
     var deadline: Duration { get }
     func run(_ call: ToolCall, context: ToolContext) async throws -> String
     /// The text the model (and the persisted transcript) sees when `run` throws. The default reveals only
@@ -65,8 +66,9 @@ public struct ToolContext: Sendable {
     /// - Throws: `CancellationError` if the turn was stopped, or the tool's deadline passed, first.
     ///   In that case the tool must not perform its effect, and the executor has already reported the call
     ///   as stopped or timed out: a side-effecting call as having no effect, an idempotent one with its retry key.
-    /// - After it returns, the executor no longer cancels this call: a stop waits for it to finish
-    ///   (up to the post-commit grace period) and reports `.completedAfterStop`.
+    /// - After it returns, the executor no longer cancels this call: a stop or deadline waits for it to finish,
+    ///   up to the post-commit grace period. The call is then reported as `.completedAfterStop`, or as `.failed`
+    ///   with its retry key if the tool throws, or as `.outcomeUnknown` if it has not finished in time.
     ///
     /// Calling it more than once is harmless. Every tool class may call it; `.sideEffecting` tools must.
     public func commit() throws { try gate.commit() }

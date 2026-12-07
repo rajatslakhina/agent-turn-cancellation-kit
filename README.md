@@ -200,7 +200,7 @@ struct MessagesClient: ModelClient {
 
 ## Verification
 
-What was verified for v2.1.5, and how:
+What was verified for v2.1.6, and how:
 
 - **Locally** (Xcode 27.2, Swift 6.4.2, macOS 27.2):
   - `rm -rf .build && swift build -Xswiftc -warnings-as-errors`: 0 warnings, 0 errors.
@@ -215,7 +215,7 @@ What was verified for v2.1.5, and how:
 Swift 6 language mode (`swift-tools-version: 6.0`), iOS 18+ / macOS 15+ (for `Synchronization.Mutex`).
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/agent-turn-cancellation-kit.git", from: "2.1.5")
+.package(url: "https://github.com/rajatslakhina/agent-turn-cancellation-kit.git", from: "2.1.6")
 ```
 
 ## License
