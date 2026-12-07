@@ -1,0 +1,117 @@
+import Synchronization
+import TurnScope
+
+/// Counts the side effects the demo tools *actually* performed, independent of what the transcript says.
+/// The demo shows both, so you can check that the `tool_result` the model receives matches reality.
+public final class EffectLedger: Sendable {
+    private let counts = Mutex<[String: Int]>([:])
+    public init() {}
+
+    public func record(_ toolName: String) {
+        counts.withLock { $0[toolName, default: 0] = $0[toolName, default: 0].addingSaturatingOne }
+    }
+
+    public func count(for toolName: String) -> Int { counts.withLock { $0[toolName, default: 0] } }
+}
+
+extension Int {
+    fileprivate var addingSaturatingOne: Int { self == .max ? .max : self + 1 }
+}
+
+/// A demo tool that waits `beforeCommit`, commits if it is side-effecting, waits `afterCommit`, then
+/// records its effect in the ledger. Pure tools record nothing.
+public struct DemoTool: AgentTool {
+    public let name: String
+    public let effect: ToolEffect
+    public let deadline: Duration
+    let beforeCommit: Duration
+    let afterCommit: Duration
+    let output: String
+    let ledger: EffectLedger
+    let clock: any TurnClock
+
+    public func run(_ call: ToolCall, context: ToolContext) async throws -> String {
+        try await clock.sleep(for: beforeCommit)
+        if effect == .sideEffecting {
+            try context.commit()  // throws if the turn was stopped first: the invite is then never sent
+        }
+        // After commit the executor no longer cancels this task, so this sleep runs to completion.
+        try await clock.sleep(for: afterCommit)
+        if effect != .pure { ledger.record(name) }
+        return output
+    }
+}
+
+/// When the demo taps Stop by itself, so each screenshot shows one stop semantics.
+public enum AutoStop: String, CaseIterable, Sendable {
+    /// Nobody taps Stop.
+    case off
+    /// Stop while the first response is still streaming.
+    case duringStream
+    /// Stop while `send_invites` is preparing, before its point of no return.
+    case beforeCommit
+    /// Stop the instant `send_invites` passes its point of no return.
+    case afterCommit
+}
+
+/// The scripted "dinner planner" agent the demo runs.
+public enum DemoScenario {
+    public static let firstPrompt = "Book dinner for 4 on Friday and invite the team."
+    public static let followUpPrompt = "Did the invite go out?"
+
+    public static let searchTool = "search_restaurants"
+    public static let holdTool = "hold_table"
+    public static let inviteTool = "send_invites"
+
+    public static func tools(ledger: EffectLedger, clock: any TurnClock = SystemTurnClock()) -> [any AgentTool] {
+        [
+            DemoTool(name: searchTool, effect: .pure, deadline: .seconds(4),
+                     beforeCommit: .milliseconds(900), afterCommit: .zero,
+                     output: "3 matches; best: Sora Kitchen, 7:30 pm, 0.4 km away", ledger: ledger, clock: clock),
+            DemoTool(name: holdTool, effect: .idempotent, deadline: .seconds(4),
+                     beforeCommit: .milliseconds(700), afterCommit: .zero,
+                     output: "Held a table for 4 at Sora Kitchen, Friday 7:30 pm", ledger: ledger, clock: clock),
+            DemoTool(name: inviteTool, effect: .sideEffecting, deadline: .seconds(4),
+                     beforeCommit: .milliseconds(1_200), afterCommit: .milliseconds(1_500),
+                     output: "Calendar invite sent to 4 people", ledger: ledger, clock: clock),
+        ]
+    }
+
+    /// Replies like a model would: from the prompt, the iteration, and the `tool_result` text in the history.
+    public static func model(clock: any TurnClock = SystemTurnClock()) -> ScriptedModel {
+        let ids = ToolUseIDs()
+        return ScriptedModel(clock: clock) { request in
+            let beat = ScriptedModel.Step.pause(.milliseconds(350))
+            if request.latestPrompt == followUpPrompt {
+                guard let result = request.latestToolResult(named: inviteTool) else {
+                    return [.text("I haven't tried to send an invite in this conversation yet.")]
+                }
+                return [.text("Here is what my tool log says about \(inviteTool): "), beat, .text("“\(result)”")]
+            }
+            switch request.iterationIndex {
+            case 0:
+                return [.text("Sure. "), beat, .text("I'll look for "), beat, .text("a table for four "), beat,
+                        .text("near the office first."), beat,
+                        .toolUse(ToolCall(id: ids.next(), name: searchTool, input: #"{"party":4,"day":"Friday"}"#))]
+            case 1:
+                return [.text("Sora Kitchen has 7:30 pm. "), beat, .text("Holding it and inviting the team."), beat,
+                        .toolUse(ToolCall(id: ids.next(), name: holdTool, input: #"{"venue":"Sora Kitchen"}"#)),
+                        .toolUse(ToolCall(id: ids.next(), name: inviteTool, input: #"{"attendees":4}"#))]
+            default:
+                return [.text("Done: table held at Sora Kitchen for Friday 7:30 pm, and the invite went to all 4.")]
+            }
+        }
+    }
+}
+
+/// Fresh `tool_use` ids for every response, as a real model produces, so repeated prompts never collide.
+final class ToolUseIDs: Sendable {
+    private let counter = Mutex<UInt64>(0)
+    func next() -> String {
+        let value = counter.withLock { count -> UInt64 in
+            count = count == .max ? .max : count + 1
+            return count
+        }
+        return "toolu_\(value)"
+    }
+}

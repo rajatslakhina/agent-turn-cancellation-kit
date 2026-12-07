@@ -1,0 +1,270 @@
+import SwiftUI
+import TurnScope
+
+/// The demo console: a conversation with a Stop button, each tool's cancellation class and outcome,
+/// the side effects that really happened, and the exact history the next request will carry.
+public struct AgentConsoleView: View {
+    public enum Pane: String, CaseIterable, Identifiable, Sendable {
+        case conversation = "Conversation"
+        case nextRequest = "Next request"
+        public var id: String { rawValue }
+    }
+
+    @State private var model: AgentConsoleModel
+    @State private var pane: Pane
+    @State private var draft = DemoScenario.firstPrompt
+    private let autoStart: Bool
+
+    public init(autoStop: AutoStop, followUp: Bool, autoStart: Bool, pane: Pane,
+                configuration: AgentSession.Configuration) {
+        _model = State(initialValue: AgentConsoleModel(autoStop: autoStop, followUp: followUp, configuration: configuration))
+        _pane = State(initialValue: pane)
+        self.autoStart = autoStart
+    }
+
+    public var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("Pane", selection: $pane) {
+                    ForEach(Pane.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        LedgerCard(model: model)
+                        switch pane {
+                        case .conversation: conversation
+                        case .nextRequest: NextRequestPane(messages: model.nextRequest, violations: model.violations)
+                        }
+                    }
+                    .padding()
+                }
+                composer
+            }
+            .navigationTitle("TurnScope")
+        }
+        .task {
+            if autoStart { model.send(DemoScenario.firstPrompt) }
+        }
+    }
+
+    @ViewBuilder private var conversation: some View {
+        if model.turns.isEmpty {
+            Text("Send the prompt, then tap Stop at any moment. Each tool reacts according to its class.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        ForEach(model.turns) { turn in
+            TurnCard(turn: turn, isRunning: model.runningTurn == turn.id)
+        }
+    }
+
+    private var composer: some View {
+        HStack(spacing: 8) {
+            TextField("Message", text: $draft)
+                .textFieldStyle(.roundedBorder)
+            if model.isRunning {
+                Button(role: .destructive) { model.stop() } label: {
+                    Label("Stop", systemImage: "stop.circle.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            } else {
+                Button { model.send(draft) } label: {
+                    Label("Send", systemImage: "arrow.up.circle.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(draft.allSatisfy(\.isWhitespace))
+            }
+        }
+        .padding()
+        .background(.bar)
+    }
+}
+
+private struct LedgerCard: View {
+    let model: AgentConsoleModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("What really happened").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            HStack(spacing: 16) {
+                Label("Invites sent: \(model.invitesSent)", systemImage: "envelope")
+                Label("Tables held: \(model.tablesHeld)", systemImage: "fork.knife")
+            }
+            .font(.subheadline.monospacedDigit())
+            Text("Session \(model.isRunning ? "running a turn" : "idle") · \(model.turns.count) turn(s) · never cancelled by Stop")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+private struct TurnCard: View {
+    let turn: TurnViewState
+    let isRunning: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(turn.id.description).font(.caption.monospaced()).foregroundStyle(.secondary)
+                Spacer()
+                OutcomeBadge(outcome: turn.outcome, stopReason: turn.stopReason, isRunning: isRunning)
+            }
+            Text(turn.prompt)
+                .font(.callout.weight(.medium))
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
+            if !turn.text.isEmpty {
+                Text(turn.text).font(.callout)
+            }
+            ForEach(turn.tools) { tool in
+                ToolRow(tool: tool)
+            }
+        }
+        .padding(12)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
+    }
+}
+
+private struct OutcomeBadge: View {
+    let outcome: TurnOutcome?
+    let stopReason: StopReason?
+    let isRunning: Bool
+
+    var body: some View {
+        Text(label)
+            .font(.caption2.weight(.bold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.18), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    private var label: String {
+        switch outcome {
+        case .completed: return "COMPLETED"
+        case .stopped(let reason): return "STOPPED · \(reason.rawValue)"
+        case .failed: return "FAILED"
+        case nil: return stopReason == nil ? (isRunning ? "RUNNING" : "QUEUED") : "STOPPING…"
+        }
+    }
+
+    private var color: Color {
+        switch outcome {
+        case .completed: return .green
+        case .stopped: return .orange
+        case .failed: return .red
+        case nil: return .blue
+        }
+    }
+}
+
+private struct ToolRow: View {
+    let tool: ToolRowState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "wrench.and.screwdriver").foregroundStyle(.secondary)
+                Text(tool.name).font(.footnote.monospaced().weight(.semibold))
+                EffectChip(effect: tool.effect)
+                if tool.committed {
+                    Text("COMMITTED").font(.caption2.weight(.bold)).foregroundStyle(.purple)
+                }
+                Spacer()
+                if tool.outcome == nil { ProgressView().controlSize(.small) }
+            }
+            if let outcome = tool.outcome {
+                Text(outcome.toolResultContent)
+                    .font(.caption)
+                    .foregroundStyle(outcome.isError ? Color.orange : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(8)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct EffectChip: View {
+    let effect: ToolEffect
+
+    var body: some View {
+        Text(label)
+            .font(.caption2.weight(.bold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.18), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    private var label: String {
+        switch effect {
+        case .pure: return "PURE"
+        case .idempotent: return "IDEMPOTENT"
+        case .sideEffecting: return "SIDE-EFFECT"
+        }
+    }
+
+    private var color: Color {
+        switch effect {
+        case .pure: return .teal
+        case .idempotent: return .indigo
+        case .sideEffecting: return .pink
+        }
+    }
+}
+
+private struct NextRequestPane: View {
+    let messages: [WireMessage]
+    let violations: [WireViolation]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if messages.isEmpty {
+                Text("No turns yet. After a turn ends, this shows the exact history the next request carries.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                Label(
+                    violations.isEmpty
+                        ? "Every tool_use has a tool_result in the next message"
+                        : "\(violations.count) request-shape violation(s)",
+                    systemImage: violations.isEmpty ? "checkmark.seal.fill" : "xmark.octagon.fill"
+                )
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(violations.isEmpty ? Color.green : Color.red)
+            }
+            ForEach(Array(messages.enumerated()), id: \.offset) { index, message in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(index) · \(message.role.rawValue)").font(.caption.monospaced().weight(.bold))
+                    ForEach(Array(message.content.enumerated()), id: \.offset) { _, block in
+                        Text(Self.describe(block))
+                            .font(.caption.monospaced())
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+    }
+
+    static func describe(_ block: WireBlock) -> String {
+        switch block {
+        case .text(let text): return "text: \(text)"
+        case .toolUse(let id, let name, _): return "tool_use \(id) \(name)"
+        case .toolResult(let id, let content, let isError):
+            return "tool_result \(id)\(isError ? " (is_error)" : ""): \(content)"
+        }
+    }
+}
