@@ -106,12 +106,14 @@ final class ToolExecutorTests: XCTestCase {
             return "sent"
         }
         let task = start(tool, clock: clock, grace: .seconds(2), onCommit: { committed.fire() })
+        let completion = Completion(of: task)
         await eventually { committed.isFired }
         await eventually { clock.sleeperCount == 1 }  // only the deadline timer
         task.cancel()
         await eventually { clock.sleeperCount == 2 }  // deadline timer + grace timer
         clock.advance(by: .milliseconds(1_999))
-        try? await Task.sleep(for: .milliseconds(20))
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(completion.isDone, "must keep waiting until the full grace period has elapsed")
         clock.advance(by: .milliseconds(1))
         let outcome = await task.value
         XCTAssertEqual(outcome, .outcomeUnknown(idempotencyKey: key))
@@ -131,11 +133,15 @@ final class ToolExecutorTests: XCTestCase {
             return "sent"
         }
         let task = start(tool, clock: clock)
+        let completion = Completion(of: task)
         await eventually { started.isFired }
         await eventually { clock.sleeperCount == 1 }
-        clock.advance(by: .seconds(3))
+        clock.advance(by: .milliseconds(2_999))
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(completion.isDone, "must not time out before the deadline")
+        clock.advance(by: .milliseconds(1))
         let outcome = await task.value
-        XCTAssertEqual(outcome, .timedOut)
+        XCTAssertEqual(outcome, .timedOut(idempotencyKey: nil))
         proceed.fire()
         try? await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(effects.count, 0)
@@ -174,42 +180,90 @@ final class ToolExecutorTests: XCTestCase {
             throw Boom()
         }
         let outcome = await start(tool).value
-        guard case .failed(let message) = outcome else { return XCTFail("expected .failed, got \(outcome)") }
-        XCTAssertTrue(message.contains("point of no return"), message)
+        XCTAssertEqual(outcome, .failed("failed after its point of no return; the effect may be partial: the tool failed (Boom)"))
     }
 
     func testToolErrorBeforeCommitIsAPlainFailure() async {
         struct Boom: Error {}
         let tool = ClosureTool(name: "t", effect: .idempotent) { _, _ in throw Boom() }
         let outcome = await start(tool).value
-        XCTAssertEqual(outcome, .failed("Boom()"))
+        XCTAssertEqual(outcome, .failed("the tool failed (Boom)"))
     }
 
-    /// Stop and commit race on real threads. Whatever the interleaving, the reported outcome must match
-    /// reality: "no effect" outcomes with zero effects, "it happened" outcomes with exactly one.
+    func testToolCanChooseWhatTheModelSeesForItsErrors() async {
+        struct Detailed: AgentTool {
+            let name = "t"
+            let effect = ToolEffect.pure
+            let deadline = Duration.seconds(5)
+            struct Missing: Error {}
+            func run(_ call: ToolCall, context: ToolContext) async throws -> String { throw Missing() }
+            func describe(_ error: any Error) -> String { "no restaurant matched" }
+        }
+        let outcome = await start(Detailed()).value
+        XCTAssertEqual(outcome, .failed("no restaurant matched"))
+    }
+
+    func testIdempotentToolThatTimesOutIsReportedAsPossiblyApplied() async {
+        let clock = ManualClock()
+        let started = TestSignal()
+        let tool = ClosureTool(name: "t", effect: .idempotent, deadline: .seconds(2)) { _, _ in
+            started.fire()
+            try await TestSignal().wait()
+            return "held"
+        }
+        let task = start(tool, clock: clock)
+        await eventually { started.isFired }
+        await eventually { clock.sleeperCount == 1 }
+        clock.advance(by: .seconds(2))
+        let outcome = await task.value
+        XCTAssertEqual(outcome, .timedOut(idempotencyKey: key))
+        XCTAssertTrue(outcome.toolResultContent.contains(#""idempotency_key": "\#(key)""#), outcome.toolResultContent)
+        XCTAssertFalse(outcome.toolResultContent.contains("no effect"))
+    }
+
+    /// Stop and commit race on real threads. The tool is held just before `commit()`; each round releases
+    /// it and cancels the turn back to back (alternating which goes first), so both orders really happen.
+    /// Whatever the interleaving, the reported outcome must match reality, and across the rounds both a
+    /// "no effect" and an "it happened" outcome must occur, or the test isn't exercising the race.
     func testRacingStopAgainstCommitAlwaysReportsWhatReallyHappened() async {
-        for _ in 0..<200 {
+        var sawAbandoned = 0
+        var sawCommitted = 0
+        for round in 0..<200 {
             let effects = Counter()
-            let ready = TestSignal()
+            let atCommitPoint = TestSignal()
+            let release = TestSignal()
+            let finished = TestSignal()
             let tool = ClosureTool(name: "t", effect: .sideEffecting) { _, context in
-                ready.fire()
+                defer { finished.fire() }
+                atCommitPoint.fire()
+                await release.waitIgnoringCancellation()
                 try context.commit()
                 effects.increment()
                 return "sent"
             }
             let task = start(tool, clock: SystemTurnClock())
-            await eventually { ready.isFired }
-            task.cancel()
+            await eventually { atCommitPoint.isFired }
+            if round.isMultiple(of: 2) {
+                release.fire()
+                task.cancel()
+            } else {
+                task.cancel()
+                release.fire()
+            }
             let outcome = await task.value
-            try? await Task.sleep(for: .milliseconds(1))
+            await eventually { finished.isFired }  // the tool has either committed and counted, or thrown
             switch outcome {
             case .abandonedBeforeCommit:
+                sawAbandoned += 1
                 XCTAssertEqual(effects.count, 0)
             case .succeeded, .completedAfterStop:
+                sawCommitted += 1
                 XCTAssertEqual(effects.count, 1)
             default:
                 XCTFail("unexpected outcome \(outcome)")
             }
         }
+        XCTAssertGreaterThan(sawAbandoned, 0, "the stop never won; the race was not exercised")
+        XCTAssertGreaterThan(sawCommitted, 0, "the commit never won; the race was not exercised")
     }
 }

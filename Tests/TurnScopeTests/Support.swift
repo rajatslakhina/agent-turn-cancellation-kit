@@ -150,23 +150,31 @@ struct InstantClock: TurnClock {
     }
 }
 
-/// A model driven by a closure, recording every request it receives.
+/// A model driven by a closure, recording every request it receives. After the closure returns it yields
+/// `.end` (unless `endsResponses` is false, to model a transport that drops the stream silently).
 final class ClosureModel: ModelClient {
     typealias Body = @Sendable (ModelRequest, AsyncThrowingStream<ModelEvent, any Error>.Continuation) async throws -> Void
     private let body: Body
     private let log = Mutex<[ModelRequest]>([])
 
-    init(_ body: @escaping Body) { self.body = body }
+    private let endsResponses: Bool
+
+    init(endsResponses: Bool = true, _ body: @escaping Body) {
+        self.endsResponses = endsResponses
+        self.body = body
+    }
 
     var requests: [ModelRequest] { log.withLock { $0 } }
 
     func stream(_ request: ModelRequest) -> AsyncThrowingStream<ModelEvent, any Error> {
         log.withLock { $0.append(request) }
         let body = self.body
+        let endsResponses = self.endsResponses
         return AsyncThrowingStream { continuation in
             let producer = Task {
                 do {
                     try await body(request, continuation)
+                    if endsResponses { continuation.yield(.end) }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -187,6 +195,19 @@ struct ClosureTool: AgentTool {
     func run(_ call: ToolCall, context: ToolContext) async throws -> String {
         try await body(call, context)
     }
+}
+
+/// Records when a task finishes, so a test can assert that it has *not* finished yet.
+final class Completion: Sendable {
+    private let signal = TestSignal()
+    init<T: Sendable>(of task: Task<T, Never>) {
+        let signal = self.signal
+        Task {
+            _ = await task.value
+            signal.fire()
+        }
+    }
+    var isDone: Bool { signal.isFired }
 }
 
 /// Counts effects that really happened.

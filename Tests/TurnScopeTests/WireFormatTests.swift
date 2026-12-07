@@ -158,13 +158,16 @@ final class WireFormatTests: XCTestCase {
 
     func testEveryOutcomeMapsToNonEmptyToolResultTextAndOnlyEffectsThatHappenedAreNotErrors() {
         let all: [ToolOutcome] = [
-            .succeeded("x"), .failed("x"), .timedOut, .discarded, .interrupted(idempotencyKey: "k"),
-            .abandonedBeforeCommit, .completedAfterStop("x"), .outcomeUnknown(idempotencyKey: "k"), .notStarted,
+            .succeeded("x"), .failed("x"), .timedOut(idempotencyKey: nil), .timedOut(idempotencyKey: "k"), .discarded,
+            .interrupted(idempotencyKey: "k"), .abandonedBeforeCommit, .completedAfterStop("x"),
+            .outcomeUnknown(idempotencyKey: "k"), .notStarted, .skipped(reason: "x"),
         ]
         for outcome in all { XCTAssertFalse(outcome.toolResultContent.isEmpty, "\(outcome)") }
         XCTAssertEqual(all.filter { !$0.isError }, [.succeeded("x"), .completedAfterStop("x")])
         XCTAssertTrue(ToolOutcome.interrupted(idempotencyKey: "k-1").toolResultContent.contains("k-1"))
         XCTAssertTrue(ToolOutcome.outcomeUnknown(idempotencyKey: "k-2").toolResultContent.contains("k-2"))
+        XCTAssertTrue(ToolOutcome.timedOut(idempotencyKey: nil).toolResultContent.contains("It had no effect"))
+        XCTAssertFalse(ToolOutcome.timedOut(idempotencyKey: "k-3").toolResultContent.contains("no effect"))
     }
 
     func testRequestReportsLatestPromptAndIterationIndex() {

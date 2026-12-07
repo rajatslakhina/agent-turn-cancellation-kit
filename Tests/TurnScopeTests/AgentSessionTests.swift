@@ -181,31 +181,52 @@ final class AgentSessionTests: XCTestCase {
         XCTAssertEqual(WireFormat.violations(in: request.messages), [])
     }
 
-    func testTurnDeadlineStopsTheTurnWithTurnDeadline() async throws {
+    func testTurnDeadlineStopsTheTurnWithTurnDeadlineAndNotBefore() async throws {
         let clock = ManualClock()
         let session = session(chattyModel(hold: TestSignal()), clock: clock) { $0.turnDeadline = .seconds(5) }
         let handle = try await session.send("hi")
+        let completion = Completion(of: handle.task)
         await eventually { clock.sleeperCount == 1 }
-        clock.advance(by: .seconds(5))
+        clock.advance(by: .milliseconds(4_999))
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(completion.isDone, "the turn must still be running just before its deadline")
+        clock.advance(by: .milliseconds(1))
         let outcome = await handle.outcome
         XCTAssertEqual(outcome, .stopped(.turnDeadline))
     }
 
-    func testFirstStopReasonWinsOverALaterDeadline() async throws {
+    /// The turn is kept alive after the stop by a committed tool that ignores cancellation, so the deadline
+    /// genuinely fires while the turn is still live. A last-writer-wins stop flag would report `.turnDeadline`.
+    func testFirstStopReasonWinsOverADeadlineThatFiresLater() async throws {
         let clock = ManualClock()
-        let proceed = TestSignal()
-        let model = ClosureModel { _, continuation in
-            continuation.yield(.textDelta("x"))
-            await proceed.waitIgnoringCancellation()  // keeps the turn alive after the stop
+        let committed = TestSignal()
+        let release = TestSignal()
+        let model = ClosureModel { request, continuation in
+            if request.iterationIndex == 0 { continuation.yield(.toolUse(ToolCall(id: "a", name: "send"))) }
         }
-        let session = session(model, clock: clock) { $0.turnDeadline = .seconds(5) }
-        let handle = try await session.send("hi")
-        await eventually { clock.sleeperCount == 1 }
+        let send = ClosureTool(name: "send", effect: .sideEffecting) { _, context in
+            try context.commit()
+            await release.waitIgnoringCancellation()
+            return "sent"
+        }
+        let session = session(model, tools: [send], clock: clock) {
+            $0.turnDeadline = .seconds(5)
+            $0.postCommitGrace = .seconds(60)
+        }
+        let handle = try await session.send("go")
+        let log = EventLog(handle.events)
+        await eventually { log.contains(\.isToolCommitted) }
+        await eventually { clock.sleeperCount == 2 }  // turn deadline + tool deadline
         await session.stop(handle.id)
+        await eventually { clock.sleeperCount == 3 }  // + post-commit grace timer
         clock.advance(by: .seconds(5))
-        proceed.fire()
+        await eventually { await session.deadlineFirings == 1 }
+        release.fire()
         let outcome = await handle.outcome
         XCTAssertEqual(outcome, .stopped(.userStopped))
+        await eventually { log.contains(\.isEnded) }
+        XCTAssertEqual(log.all.filter { if case .stopRequested = $0 { true } else { false } }, [.stopRequested(.userStopped)])
+        _ = committed
     }
 
     func testCloseStopsTheRunningTurnAndRejectsNewOnes() async throws {
@@ -265,8 +286,12 @@ final class AgentSessionTests: XCTestCase {
             continuation.yield(.textDelta("67890"))
         }
         let session = session(model) { $0.maxCharactersPerIteration = 7 }
-        let outcome = await (try await session.send("big")).outcome
+        let handle = try await session.send("big")
+        let log = EventLog(handle.events)
+        let outcome = await handle.outcome
         XCTAssertEqual(outcome, .failed("model response exceeded 7 characters"))
+        await eventually { log.contains(\.isEnded) }
+        XCTAssertEqual(log.all.last, .ended(.failed("model response exceeded 7 characters")), "`.ended` is last on failure paths too")
     }
 
     func testTooManyToolCallsInOneResponseFailsTheTurn() async throws {
@@ -276,6 +301,14 @@ final class AgentSessionTests: XCTestCase {
         let session = session(model) { $0.maxToolCallsPerIteration = 2 }
         let outcome = await (try await session.send("many")).outcome
         XCTAssertEqual(outcome, .failed("model requested more than 2 tools in one response"))
+        // The two calls already received are answered with the failure, not with "the user stopped".
+        let messages = await session.transcript.wireMessages
+        guard let results = messages.last?.content, results.count == 2 else { return XCTFail("expected 2 tool_results") }
+        for case .toolResult(_, let content, let isError) in results {
+            XCTAssertTrue(isError)
+            XCTAssertEqual(content, "Not run: the turn failed before this tool ran (model requested more than 2 tools in one response).")
+        }
+        XCTAssertEqual(WireFormat.violations(in: messages), [])
     }
 
     func testUnknownToolIsAnsweredWithAnErrorAndTheTurnContinues() async throws {
@@ -312,11 +345,10 @@ final class AgentSessionTests: XCTestCase {
         await eventually { log.contains(\.isTextDelta) }
         await session.stop(handle.id)
         _ = await handle.outcome
+        await session.drain()
         let saved = await store.latest
         XCTAssertEqual(saved?.turns.first?.outcome, .stopped(.userStopped))
         XCTAssertEqual(saved?.turns.first?.iterations.first?.text, "Hello")
-        let saves = await store.saveCount
-        XCTAssertEqual(saves, 1)
     }
 
     func testTranscriptKeepsAtMostTheConfiguredNumberOfTurns() async throws {
@@ -351,12 +383,255 @@ final class AgentSessionTests: XCTestCase {
         XCTAssertEqual(key.withLock { $0 }, "s/1/toolu_9")
     }
 
+    /// The model retries an interrupted idempotent call in a later turn, echoing the key it was given.
+    /// The retry must reach the tool with the *same* key, or "a retry with this key is safe" would be false.
+    func testRetryThatEchoesTheIdempotencyKeyReachesTheToolWithTheSameKey() async throws {
+        let keys = Mutex<[String]>([])
+        let firstStarted = TestSignal()
+        let model = ClosureModel { request, continuation in
+            guard request.iterationIndex == 0 else { return }
+            if request.latestPrompt == "hold" {
+                continuation.yield(.toolUse(ToolCall(id: "toolu_1", name: "hold")))
+            } else if request.latestPrompt == "retry" {
+                // The model copies the key from the interrupted tool_result, as the text instructs.
+                let input = #"{"idempotency_key":"s/1/toolu_1"}"#
+                continuation.yield(.toolUse(ToolCall(id: "toolu_2", name: "hold", input: input)))
+            } else {
+                let foreign = #"{"idempotency_key":"other-session/1/toolu_1"}"#
+                continuation.yield(.toolUse(ToolCall(id: "toolu_3", name: "hold", input: foreign)))
+            }
+        }
+        let hold = ClosureTool(name: "hold", effect: .idempotent) { call, context in
+            keys.withLock { $0.append(context.idempotencyKey) }
+            if call.id == "toolu_1" {
+                firstStarted.fire()
+                try await TestSignal().wait()
+            }
+            return "held"
+        }
+        let session = session(model, tools: [hold])
+        let first = try await session.send("hold")
+        await eventually { firstStarted.isFired }
+        await session.stop(first.id)
+        _ = await first.outcome
+        let interrupted = await session.transcript.turns.first?.iterations.first?.results["toolu_1"]
+        XCTAssertEqual(interrupted, .interrupted(idempotencyKey: "s/1/toolu_1"))
+        XCTAssertTrue(interrupted?.toolResultContent.contains(#""idempotency_key": "s/1/toolu_1""#) == true)
+
+        _ = await (try await session.send("retry")).outcome
+        _ = await (try await session.send("foreign")).outcome
+        XCTAssertEqual(keys.withLock { $0 }, ["s/1/toolu_1", "s/1/toolu_1", "s/3/toolu_3"],
+                       "an echoed key from this session is reused; a key from another session is ignored")
+    }
+
+    func testStreamThatEndsWithoutAnEndEventFailsTheTurn() async throws {
+        let model = ClosureModel(endsResponses: false) { _, continuation in
+            continuation.yield(.textDelta("Half"))
+        }
+        let session = session(model)
+        let outcome = await (try await session.send("x")).outcome
+        XCTAssertEqual(outcome, .failed("model stream ended without an end event"))
+    }
+
+    func testToolOutputIsTruncatedToTheConfiguredLimit() async throws {
+        let model = ClosureModel { request, continuation in
+            if request.iterationIndex == 0 { continuation.yield(.toolUse(ToolCall(id: "a", name: "dump"))) }
+        }
+        let dump = ClosureTool(name: "dump", effect: .pure) { _, _ in String(repeating: "x", count: 50) }
+        let session = session(model, tools: [dump]) { $0.maxToolResultCharacters = 10 }
+        _ = await (try await session.send("x")).outcome
+        let result = await session.transcript.turns.first?.iterations.first?.results["a"]
+        XCTAssertEqual(result, .succeeded(String(repeating: "x", count: 10) + " … [truncated 40 characters]"))
+    }
+
+    func testToolInputCountsTowardTheResponseSizeLimit() async throws {
+        let model = ClosureModel { _, continuation in
+            continuation.yield(.toolUse(ToolCall(id: "a", name: "t", input: String(repeating: "y", count: 20))))
+        }
+        let session = session(model) { $0.maxCharactersPerIteration = 10 }
+        let outcome = await (try await session.send("x")).outcome
+        XCTAssertEqual(outcome, .failed("model response exceeded 10 characters"))
+    }
+
+    // MARK: - Queued turns, drain and close
+
+    /// Turn 1 is held open by a committed tool. Turn 2 is sent (superseding turn 1) and stopped while it is
+    /// still queued. Both must be recorded, in order, with their own reasons.
+    func testTurnStoppedWhileQueuedStillRecordsItselfInOrder() async throws {
+        let release = TestSignal()
+        let session = session(committedHoldModel(), tools: [committedHoldTool(release: release)])
+        let first = try await session.send("go")
+        let log = EventLog(first.events)
+        await eventually { log.contains(\.isToolCommitted) }
+        let second = try await session.send("next")
+        await session.stop(second.id)
+        release.fire()
+        let outcomes = [await first.outcome, await second.outcome]
+        XCTAssertEqual(outcomes, [.stopped(.superseded), .stopped(.userStopped)])
+        let recorded = await session.transcript.turns.map(\.id.rawValue)
+        XCTAssertEqual(recorded, [1, 2])
+        let secondIterations = await session.transcript.turns.last?.iterations.count
+        XCTAssertEqual(secondIterations, 0, "a turn stopped while queued never calls the model")
+        let firstResult = await session.transcript.turns.first?.iterations.first?.results["a"]
+        XCTAssertEqual(firstResult, .completedAfterStop("sent"))
+    }
+
+    func testCloseStopsEveryLiveTurnAndKeepsTheFirstReasonForEach() async throws {
+        let release = TestSignal()
+        let session = session(committedHoldModel(), tools: [committedHoldTool(release: release)])
+        let first = try await session.send("go")
+        let log = EventLog(first.events)
+        await eventually { log.contains(\.isToolCommitted) }
+        let second = try await session.send("next")  // supersedes the first; queued behind it
+        await session.close()
+        release.fire()
+        let outcomes = [await first.outcome, await second.outcome]
+        XCTAssertEqual(outcomes, [.stopped(.superseded), .stopped(.sessionClosed)])
+    }
+
+    func testDrainWaitsForEveryTurnAndCheckpoint() async throws {
+        let store = InMemoryTranscriptStore()
+        let session = session(chattyModel(), store: store)
+        try await session.send("a")
+        try await session.send("b", policy: .supersedeRunningTurn)
+        await session.drain()
+        let prompts = await session.transcript.turns.map(\.prompt)
+        XCTAssertEqual(prompts, ["a", "b"])
+        let saved = await store.latest?.turns.map(\.prompt)
+        XCTAssertEqual(saved, ["a", "b"])
+    }
+
+    func testCommittedToolThatOverrunsTheGraceIsRecordedAsOutcomeUnknown() async throws {
+        let clock = ManualClock()
+        let release = TestSignal()
+        let session = session(committedHoldModel(), tools: [committedHoldTool(release: release)], clock: clock) {
+            $0.postCommitGrace = .seconds(2)
+        }
+        let handle = try await session.send("go")
+        let log = EventLog(handle.events)
+        await eventually { log.contains(\.isToolCommitted) }
+        await session.stop(handle.id)
+        await eventually { clock.sleeperCount == 3 }  // turn deadline + tool deadline + grace
+        clock.advance(by: .seconds(2))
+        let outcome = await handle.outcome
+        XCTAssertEqual(outcome, .stopped(.userStopped))
+        let transcript = await session.transcript
+        XCTAssertEqual(transcript.turns.first?.iterations.first?.results["a"], .outcomeUnknown(idempotencyKey: "s/1/a"))
+        XCTAssertEqual(transcript.effectsNeedingAttention.map(\.call.id), ["a"])
+        release.fire()
+    }
+
+    // MARK: - Checkpoints and recovery
+
+    /// A checkpoint is written the moment a tool commits, while it is still running. If the app dies then,
+    /// recovery from that checkpoint must say the effect may have happened, never "it had no effect".
+    func testCheckpointAtCommitRecoversAsOutcomeUnknownAfterTheAppIsTerminated() async throws {
+        let store = InMemoryTranscriptStore()
+        let release = TestSignal()
+        let session = session(committedHoldModel(), tools: [committedHoldTool(release: release)], store: store)
+        let handle = try await session.send("go")
+        let log = EventLog(handle.events)
+        await eventually { log.contains(\.isToolCommitted) }
+        await eventually { await store.latest?.turns.first?.iterations.first?.committed.contains("a") == true }
+        guard let checkpoint = await store.latest else { return XCTFail("no checkpoint") }
+        XCTAssertNil(checkpoint.turns.first?.outcome, "written while the turn was still running")
+
+        // "Relaunch": a new session restored from the checkpoint taken at the commit moment.
+        let restoredModel = ClosureModel { _, continuation in continuation.yield(.textDelta("ok")) }
+        let restored = AgentSession(id: "s", model: restoredModel, tools: [], restoring: checkpoint)
+        let recovered = await restored.transcript
+        XCTAssertEqual(recovered.turns.first?.outcome, .failed("the app stopped before this turn finished"))
+        XCTAssertEqual(recovered.turns.first?.iterations.first?.results["a"], .outcomeUnknown(idempotencyKey: "s/1/a"))
+        XCTAssertEqual(WireFormat.violations(in: recovered.wireMessages), [])
+
+        let next = try await restored.send("after relaunch")
+        XCTAssertEqual(next.id, TurnID(2), "turn numbers continue after the restored turns")
+        let nextOutcome = await next.outcome
+        XCTAssertEqual(nextOutcome, .completed)
+        release.fire()
+        await session.drain()
+    }
+
+    func testRecoveryDistinguishesUndispatchedAndRunningUncommittedCalls() {
+        let notRun = ToolCall(id: "n", name: "t")
+        let running = ToolCall(id: "r", name: "t")
+        let done = ToolCall(id: "d", name: "t")
+        let unfinished = TurnRecord(id: TurnID(1), prompt: "p", iterations: [
+            IterationRecord(toolCalls: [done, running, notRun], results: ["d": .succeeded("ok")],
+                            dispatched: ["d": "s/1/d", "r": "s/1/r"]),
+        ])
+        var transcript = Transcript()
+        transcript.append(unfinished, retainingAtMost: 10)
+        let iteration = transcript.recoveringUnfinishedTurns().turns.first?.iterations.first
+        XCTAssertEqual(iteration?.results["d"], .succeeded("ok"))
+        XCTAssertEqual(iteration?.results["n"], .skipped(reason: "the app stopped before this tool was called."))
+        guard case .skipped(let reason)? = iteration?.results["r"] else { return XCTFail("expected .skipped") }
+        XCTAssertTrue(reason.contains("s/1/r"), reason)
+    }
+
+    func testSlowStoreNeverDelaysTheTurnOrTheNextOne() async throws {
+        let unblock = TestSignal()
+        let store = BlockingStore(until: unblock)
+        let session = session(chattyModel(), store: store)
+        let first = await (try await session.send("a")).outcome
+        let second = await (try await session.send("b")).outcome
+        XCTAssertEqual([first, second], [.completed, .completed])
+        unblock.fire()
+        await session.drain()
+        let saved = await store.latestPrompts
+        XCTAssertEqual(saved, ["a", "b"], "after the store unblocks, the newest checkpoint is written last")
+    }
+
+    func testSystemClockClampsDurationsThatWouldTrap() async {
+        let sleeper = Task { try await SystemTurnClock().sleep(for: .seconds(Int64.max)) }
+        sleeper.cancel()
+        do {
+            try await sleeper.value
+            XCTFail("expected cancellation")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
+
+    // MARK: - Helpers
+
+    /// iteration 0 asks for tool "a" (`commit`), iteration 1 finishes.
+    private func committedHoldModel() -> ClosureModel {
+        ClosureModel { request, continuation in
+            if request.iterationIndex == 0, request.latestPrompt == "go" {
+                continuation.yield(.toolUse(ToolCall(id: "a", name: "commit")))
+            } else {
+                continuation.yield(.textDelta("done"))
+            }
+        }
+    }
+
+    /// Commits at once, then waits for `release`, ignoring cancellation.
+    private func committedHoldTool(release: TestSignal) -> ClosureTool {
+        ClosureTool(name: "commit", effect: .sideEffecting) { _, context in
+            try context.commit()
+            await release.waitIgnoringCancellation()
+            return "sent"
+        }
+    }
+
     // MARK: - The "stop, then send again" check, shared by the real session and the broken one
 
     private func stopFirstThenSendSecond(using driver: some StopThenSendDriver) async -> TurnOutcome? {
         guard await driver.startAndWaitForOutput("first") else { return nil }
         await driver.stopCurrent()
         return await driver.runToEnd("second")
+    }
+}
+
+/// A store whose saves wait until `until` fires.
+actor BlockingStore: TranscriptStore {
+    private let until: TestSignal
+    private(set) var latestPrompts: [String] = []
+    init(until: TestSignal) { self.until = until }
+    func save(_ transcript: Transcript) async {
+        await until.waitIgnoringCancellation()
+        latestPrompts = transcript.turns.map(\.prompt)
     }
 }
 

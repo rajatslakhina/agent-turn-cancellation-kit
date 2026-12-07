@@ -33,6 +33,7 @@ public enum TurnOutcome: Sendable, Codable, Equatable {
 
 /// What a running turn reports, in order, on `TurnHandle.events`. `.ended` is always the last event.
 public enum TurnEvent: Sendable, Equatable {
+    /// The turn's task began running (after any previous turn finished draining).
     case started
     case textDelta(String)
     case toolStarted(ToolCall, ToolEffect)
@@ -48,11 +49,12 @@ public protocol TurnClock: Sendable {
     func sleep(for duration: Duration) async throws
 }
 
-/// `ContinuousClock`, behind `TurnClock`.
+/// `ContinuousClock`, behind `TurnClock`. Durations are clamped to 1 ms ... 1 h first:
+/// `ContinuousClock.sleep` traps on durations too large to represent in nanoseconds.
 public struct SystemTurnClock: TurnClock {
     public init() {}
     public func sleep(for duration: Duration) async throws {
-        try await ContinuousClock().sleep(for: duration)
+        try await ContinuousClock().sleep(for: Limits.clamp(duration))
     }
 }
 
@@ -67,6 +69,9 @@ enum Limits {
     }
 
     static func atLeastOne(_ value: Int) -> Int { max(1, value) }
+
+    /// Clamps a caller-supplied count to `1 ... ceiling`.
+    static func count(_ value: Int, ceiling: Int) -> Int { min(max(1, value), ceiling) }
 }
 
 extension UInt64 {

@@ -14,10 +14,10 @@ public struct AgentConsoleView: View {
     @State private var pane: Pane
     @State private var draft = DemoScenario.firstPrompt
     private let autoStart: Bool
+    private static let bottomID = "bottom"
 
-    public init(autoStop: AutoStop, followUp: Bool, autoStart: Bool, pane: Pane,
-                configuration: AgentSession.Configuration) {
-        _model = State(initialValue: AgentConsoleModel(autoStop: autoStop, followUp: followUp, configuration: configuration))
+    public init(options: ConsoleOptions, autoStart: Bool, pane: Pane, configuration: AgentSession.Configuration) {
+        _model = State(initialValue: AgentConsoleModel(options: options, configuration: configuration))
         _pane = State(initialValue: pane)
         self.autoStart = autoStart
     }
@@ -32,22 +32,53 @@ public struct AgentConsoleView: View {
                 .padding(.horizontal)
                 .padding(.vertical, 8)
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        LedgerCard(model: model)
-                        switch pane {
-                        case .conversation: conversation
-                        case .nextRequest: NextRequestPane(messages: model.nextRequest, violations: model.violations)
+                LedgerCard(model: model)
+                    .padding(.horizontal)
+                    .padding(.bottom, 4)
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            switch pane {
+                            case .conversation: conversation
+                            case .nextRequest: NextRequestPane(messages: model.nextRequest, violations: model.violations)
+                            }
+                            Color.clear.frame(height: 1).id(Self.bottomID)
+                        }
+                        .padding()
+                    }
+                    .onChange(of: model.turns) {
+                        // Keep the newest output in view while a turn streams.
+                        if pane == .conversation, model.focusTurn == nil {
+                            withAnimation { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
                         }
                     }
-                    .padding()
+                    .onChange(of: model.focusTurn) {
+                        // A scripted scenario finished: bring the stopped turn's header into view.
+                        if pane == .conversation, let turn = model.focusTurn {
+                            withAnimation { proxy.scrollTo(turn, anchor: .top) }
+                        }
+                    }
                 }
                 composer
             }
             .navigationTitle("TurnScope")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
         }
         .task {
-            if autoStart { model.send(DemoScenario.firstPrompt) }
+            // A tool reported as `.outcomeUnknown` may still finish later; keep the ledger honest.
+            while !Task.isCancelled {
+                model.refreshLedger()
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
+        .task {
+            if autoStart {
+                model.send(DemoScenario.firstPrompt)
+                draft = ""
+            }
         }
     }
 
@@ -59,6 +90,7 @@ public struct AgentConsoleView: View {
         }
         ForEach(model.turns) { turn in
             TurnCard(turn: turn, isRunning: model.runningTurn == turn.id)
+                .id(turn.id)
         }
     }
 
@@ -73,7 +105,10 @@ public struct AgentConsoleView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
             } else {
-                Button { model.send(draft) } label: {
+                Button {
+                    model.send(draft)
+                    draft = ""
+                } label: {
                     Label("Send", systemImage: "arrow.up.circle.fill")
                 }
                 .buttonStyle(.borderedProminent)
@@ -96,7 +131,7 @@ private struct LedgerCard: View {
                 Label("Tables held: \(model.tablesHeld)", systemImage: "fork.knife")
             }
             .font(.subheadline.monospacedDigit())
-            Text("Session \(model.isRunning ? "running a turn" : "idle") · \(model.turns.count) turn(s) · never cancelled by Stop")
+            Text("Session \(model.isRunning ? "running a turn" : "idle") · \(model.turns.count) turn(s) · \(model.completedAfterAStop) completed after a Stop")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -111,25 +146,30 @@ private struct TurnCard: View {
     let isRunning: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(turn.id.description).font(.caption.monospaced()).foregroundStyle(.secondary)
                 Spacer()
                 OutcomeBadge(outcome: turn.outcome, stopReason: turn.stopReason, isRunning: isRunning)
             }
             Text(turn.prompt)
-                .font(.callout.weight(.medium))
-                .padding(10)
+                .font(.subheadline.weight(.medium))
+                .padding(8)
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
-            if !turn.text.isEmpty {
-                Text(turn.text).font(.callout)
+            ForEach(turn.items) { item in
+                switch item {
+                case .text(_, let text): Text(text).font(.subheadline)
+                case .tool(let tool): ToolRow(tool: tool)
+                }
             }
-            ForEach(turn.tools) { tool in
-                ToolRow(tool: tool)
+            if turn.textCutOff {
+                Label("Cut off by Stop. Saved to the transcript, marked as interrupted.", systemImage: "scissors")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
         }
-        .padding(12)
+        .padding(10)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
     }
 }
@@ -171,7 +211,7 @@ private struct ToolRow: View {
     let tool: ToolRowState
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
                 Image(systemName: "wrench.and.screwdriver").foregroundStyle(.secondary)
                 Text(tool.name).font(.footnote.monospaced().weight(.semibold))
@@ -189,13 +229,13 @@ private struct ToolRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(8)
+        .padding(6)
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
 private struct EffectChip: View {
-    let effect: ToolEffect
+    let effect: ToolEffect?
 
     var body: some View {
         Text(label)
@@ -211,6 +251,7 @@ private struct EffectChip: View {
         case .pure: return "PURE"
         case .idempotent: return "IDEMPOTENT"
         case .sideEffecting: return "SIDE-EFFECT"
+        case nil: return "UNKNOWN TOOL"
         }
     }
 
@@ -219,6 +260,7 @@ private struct EffectChip: View {
         case .pure: return .teal
         case .idempotent: return .indigo
         case .sideEffecting: return .pink
+        case nil: return .gray
         }
     }
 }

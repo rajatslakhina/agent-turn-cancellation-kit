@@ -5,19 +5,48 @@ import TurnScope
 public struct ToolRowState: Identifiable, Equatable, Sendable {
     public let id: String
     public let name: String
-    public let effect: ToolEffect
+    /// `nil` for a tool the session doesn't know (the model asked for a name that isn't registered).
+    public let effect: ToolEffect?
     public var committed = false
     public var outcome: ToolOutcome?
+}
+
+/// A piece of a turn, in the order it happened: a run of assistant text, or one tool call.
+public enum TurnItem: Identifiable, Equatable, Sendable {
+    case text(index: Int, String)
+    case tool(ToolRowState)
+
+    public var id: String {
+        switch self {
+        case .text(let index, _): return "text-\(index)"
+        case .tool(let tool): return "tool-\(tool.id)"
+        }
+    }
 }
 
 /// One turn as the console shows it.
 public struct TurnViewState: Identifiable, Equatable, Sendable {
     public let id: TurnID
     public let prompt: String
-    public var text = ""
-    public var tools: [ToolRowState] = []
+    public var items: [TurnItem] = []
+    /// `true` if a stop cut the model off mid-response (the transcript marks that text as interrupted).
+    public var textCutOff = false
     public var stopReason: StopReason?
     public var outcome: TurnOutcome?
+}
+
+/// What the console's launch options select. Owned by the app; see the demo's `DemoApp.swift`.
+public struct ConsoleOptions: Sendable {
+    public var autoStop: AutoStop = .off
+    /// After a stopped turn, ask "Did the invite go out?".
+    public var followUp = false
+    /// Make `search_restaurants` overrun its deadline.
+    public var slowSearch = false
+    public init(autoStop: AutoStop = .off, followUp: Bool = false, slowSearch: Bool = false) {
+        self.autoStop = autoStop
+        self.followUp = followUp
+        self.slowSearch = slowSearch
+    }
 }
 
 /// Drives `AgentConsoleView`: owns the session, folds each turn's events into view state, and after
@@ -31,27 +60,37 @@ public final class AgentConsoleModel {
     public private(set) var invitesSent = 0
     public private(set) var tablesHeld = 0
     public private(set) var runningTurn: TurnID?
+    /// Set when a scripted scenario finishes, to the turn it stopped, so the view can bring it into view.
+    public private(set) var focusTurn: TurnID?
 
-    public let autoStop: AutoStop
-    public let followUp: Bool
+    public let options: ConsoleOptions
     private let session: AgentSession
     private let ledger: EffectLedger
+    private let clock: any TurnClock
     private var didAutoStop = false
 
-    public init(autoStop: AutoStop, followUp: Bool, configuration: AgentSession.Configuration) {
+    public init(options: ConsoleOptions, configuration: AgentSession.Configuration, clock: any TurnClock = SystemTurnClock()) {
         let ledger = EffectLedger()
         self.ledger = ledger
-        self.autoStop = autoStop
-        self.followUp = followUp
+        self.options = options
+        self.clock = clock
         self.session = AgentSession(
             id: "demo",
-            model: DemoScenario.model(),
-            tools: DemoScenario.tools(ledger: ledger),
+            model: DemoScenario.model(clock: clock),
+            tools: DemoScenario.tools(ledger: ledger, clock: clock, slowSearch: options.slowSearch),
+            clock: clock,
             configuration: configuration
         )
     }
 
     public var isRunning: Bool { runningTurn != nil }
+
+    /// Turns that completed after an earlier turn in this session was stopped: observed proof that a
+    /// stop ended only its own turn.
+    public var completedAfterAStop: Int {
+        guard let firstStop = turns.firstIndex(where: { if case .stopped = $0.outcome { true } else { false } }) else { return 0 }
+        return turns[turns.index(after: firstStop)...].filter { $0.outcome == .completed }.count
+    }
 
     public func send(_ prompt: String) {
         Task { await start(prompt) }
@@ -60,6 +99,13 @@ public final class AgentConsoleModel {
     public func stop() {
         guard let turn = runningTurn else { return }
         Task { await session.stop(turn) }
+    }
+
+    /// Re-reads the ledger. Called on every event, and periodically by the view, because a tool reported
+    /// as `.outcomeUnknown` keeps running and may perform its effect after its turn has ended.
+    public func refreshLedger() {
+        invitesSent = ledger.count(for: DemoScenario.inviteTool)
+        tablesHeld = ledger.count(for: DemoScenario.holdTool)
     }
 
     private func start(_ prompt: String) async {
@@ -72,6 +118,7 @@ public final class AgentConsoleModel {
         turns.append(TurnViewState(id: handle.id, prompt: prompt))
         runningTurn = handle.id
         var deltas = 0
+        var streaming = false  // a response is mid-stream (text arrived, no tool started since)
 
         for await event in handle.events {
             guard let index = turns.lastIndex(where: { $0.id == handle.id }) else { continue }
@@ -79,38 +126,57 @@ public final class AgentConsoleModel {
             case .started:
                 break
             case .textDelta(let delta):
-                turns[index].text += delta
+                appendText(delta, toTurn: index)
+                streaming = true
                 deltas += 1
-                if autoStop == .duringStream, deltas == 3 { autoStopOnce(handle.id) }
+                if options.autoStop == .duringStream, deltas == 3 { autoStopOnce(handle.id) }
             case .toolStarted(let call, let effect):
-                turns[index].tools.append(ToolRowState(id: call.id, name: call.name, effect: effect))
-                if autoStop == .beforeCommit, call.name == DemoScenario.inviteTool {
-                    Task {
-                        try? await Task.sleep(for: .milliseconds(400))  // inside its 1.2 s preparation window
-                        autoStopOnce(handle.id)
-                    }
+                streaming = false
+                turns[index].items.append(.tool(ToolRowState(id: call.id, name: call.name, effect: effect)))
+                switch (options.autoStop, call.name) {
+                case (.beforeCommit, DemoScenario.inviteTool),  // inside its 1.2 s preparation window
+                     (.duringSearch, DemoScenario.searchTool),
+                     (.duringHold, DemoScenario.holdTool):
+                    autoStopOnce(handle.id)
+                default:
+                    break
                 }
             case .toolCommitted(let call):
                 updateTool(call.id, inTurn: index) { $0.committed = true }
-                if autoStop == .afterCommit, call.name == DemoScenario.inviteTool { autoStopOnce(handle.id) }
+                if options.autoStop == .afterCommit, call.name == DemoScenario.inviteTool { autoStopOnce(handle.id) }
             case .toolFinished(let call, let outcome):
-                if !turns[index].tools.contains(where: { $0.id == call.id }) {
-                    turns[index].tools.append(ToolRowState(id: call.id, name: call.name, effect: .pure))
+                streaming = false
+                if !turns[index].items.contains(where: { $0.id == "tool-\(call.id)" }) {
+                    // An unknown tool finishes without starting.
+                    turns[index].items.append(.tool(ToolRowState(id: call.id, name: call.name, effect: nil)))
                 }
                 updateTool(call.id, inTurn: index) { $0.outcome = outcome }
             case .stopRequested(let reason):
                 turns[index].stopReason = reason
             case .ended(let outcome):
+                if case .stopped = outcome, streaming { turns[index].textCutOff = true }
                 turns[index].outcome = outcome
             }
+            refreshLedger()
         }
 
         if runningTurn == handle.id { runningTurn = nil }
-        await refresh()
+        await refreshRequest()
 
-        if followUp, case .stopped = turns.last?.outcome, !turns.contains(where: { $0.prompt == DemoScenario.followUpPrompt }) {
-            try? await Task.sleep(for: .milliseconds(600))
+        guard case .stopped = turns.last?.outcome, options.autoStop != .off else { return }
+        if options.followUp, !turns.contains(where: { $0.prompt == DemoScenario.followUpPrompt }) {
+            try? await clock.sleep(for: .milliseconds(600))
             await start(DemoScenario.followUpPrompt)
+        }
+        focusTurn = turns.first { if case .stopped = $0.outcome { true } else { false } }?.id
+    }
+
+    private func appendText(_ delta: String, toTurn index: Int) {
+        if case .text(let textIndex, let text)? = turns[index].items.last {
+            // `last` matched, so the array is non-empty and `count - 1` is a valid index.
+            turns[index].items[turns[index].items.count - 1] = .text(index: textIndex, text + delta)
+        } else {
+            turns[index].items.append(.text(index: turns[index].items.count, delta))
         }
     }
 
@@ -122,15 +188,16 @@ public final class AgentConsoleModel {
 
     private func updateTool(_ id: String, inTurn index: Int, _ change: (inout ToolRowState) -> Void) {
         guard turns.indices.contains(index),
-              let toolIndex = turns[index].tools.firstIndex(where: { $0.id == id }) else { return }
-        change(&turns[index].tools[toolIndex])
+              let itemIndex = turns[index].items.firstIndex(where: { $0.id == "tool-\(id)" }),
+              case .tool(var tool) = turns[index].items[itemIndex] else { return }
+        change(&tool)
+        turns[index].items[itemIndex] = .tool(tool)
     }
 
-    private func refresh() async {
+    private func refreshRequest() async {
         let transcript = await session.transcript
         nextRequest = transcript.wireMessages
         violations = WireFormat.violations(in: nextRequest)
-        invitesSent = ledger.count(for: DemoScenario.inviteTool)
-        tablesHeld = ledger.count(for: DemoScenario.holdTool)
+        refreshLedger()
     }
 }

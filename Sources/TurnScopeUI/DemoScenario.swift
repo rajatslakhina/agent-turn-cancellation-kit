@@ -36,7 +36,7 @@ public struct DemoTool: AgentTool {
             try context.commit()  // throws if the turn was stopped first: the invite is then never sent
         }
         // After commit the executor no longer cancels this task, so this sleep runs to completion.
-        try await clock.sleep(for: afterCommit)
+        if afterCommit > .zero { try await clock.sleep(for: afterCommit) }
         if effect != .pure { ledger.record(name) }
         return output
     }
@@ -48,6 +48,10 @@ public enum AutoStop: String, CaseIterable, Sendable {
     case off
     /// Stop while the first response is still streaming.
     case duringStream
+    /// Stop while the pure `search_restaurants` is running.
+    case duringSearch
+    /// Stop while the idempotent `hold_table` is running.
+    case duringHold
     /// Stop while `send_invites` is preparing, before its point of no return.
     case beforeCommit
     /// Stop the instant `send_invites` passes its point of no return.
@@ -63,10 +67,13 @@ public enum DemoScenario {
     public static let holdTool = "hold_table"
     public static let inviteTool = "send_invites"
 
-    public static func tools(ledger: EffectLedger, clock: any TurnClock = SystemTurnClock()) -> [any AgentTool] {
+    /// - Parameter slowSearch: makes `search_restaurants` take 6 s against its 4 s deadline, so it times out.
+    public static func tools(
+        ledger: EffectLedger, clock: any TurnClock = SystemTurnClock(), slowSearch: Bool = false
+    ) -> [any AgentTool] {
         [
             DemoTool(name: searchTool, effect: .pure, deadline: .seconds(4),
-                     beforeCommit: .milliseconds(900), afterCommit: .zero,
+                     beforeCommit: slowSearch ? .seconds(6) : .milliseconds(900), afterCommit: .zero,
                      output: "3 matches; best: Sora Kitchen, 7:30 pm, 0.4 km away", ledger: ledger, clock: clock),
             DemoTool(name: holdTool, effect: .idempotent, deadline: .seconds(4),
                      beforeCommit: .milliseconds(700), afterCommit: .zero,

@@ -2,6 +2,9 @@
 public enum ModelEvent: Sendable, Equatable {
     case textDelta(String)
     case toolUse(ToolCall)
+    /// The model finished this response (the Messages API's `message_stop`). A stream that ends without it
+    /// was cut off: by a stop if the turn was cancelled, otherwise by a transport failure.
+    case end
 }
 
 /// The history sent for one model iteration.
@@ -42,16 +45,17 @@ public struct ModelRequest: Sendable, Equatable {
     }
 }
 
-/// A streaming model. A production client wraps an HTTP streaming request; the contract is that ending
-/// iteration of the returned stream (which happens when the turn's task is cancelled) aborts the request,
-/// typically by cancelling the `URLSession` task from the stream's `onTermination` handler.
+/// A streaming model. A production client wraps an HTTP streaming request. The contract:
+/// - yield `.end` when the response is complete (`message_stop`), then finish the stream;
+/// - ending iteration of the returned stream (which happens when the turn's task is cancelled) aborts the
+///   request, typically by cancelling the `URLSession` task from the stream's `onTermination` handler.
 public protocol ModelClient: Sendable {
     func stream(_ request: ModelRequest) -> AsyncThrowingStream<ModelEvent, any Error>
 }
 
 /// A deterministic model for tests and demos. It replies with scripted steps chosen from the request it
 /// receives (usually `latestPrompt` and `iterationIndex`, or the `tool_result` text in the history, just as a
-/// real model would read it), pausing on the injected clock between steps.
+/// real model would read it), pausing on the injected clock between steps, and yields `.end` after the last step.
 public struct ScriptedModel: ModelClient {
     public enum Step: Sendable, Equatable {
         case pause(Duration)
@@ -91,6 +95,7 @@ public struct ScriptedModel: ModelClient {
                         case .fail(let message): throw ScriptedFailure(message: message)
                         }
                     }
+                    continuation.yield(.end)
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)

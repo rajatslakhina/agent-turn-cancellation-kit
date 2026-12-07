@@ -97,7 +97,7 @@ struct ToolExecutor: Sendable {
         for await event in events {
             switch event {
             case .workFinished(let result):
-                return classify(result, gate: gate.current, stopRequested: stopRequested, effect: tool.effect)
+                return classify(result, gate: gate.current, stopRequested: stopRequested, tool: tool)
 
             case .stopRequested:
                 stopRequested = true
@@ -110,7 +110,8 @@ struct ToolExecutor: Sendable {
             case .deadlinePassed:
                 if gate.close() {
                     work.cancel()
-                    return .timedOut
+                    // An idempotent tool never needs to commit, so it may have written before the deadline.
+                    return .timedOut(idempotencyKey: tool.effect == .idempotent ? context.idempotencyKey : nil)
                 }
                 startGraceTimerIfNeeded()
 
@@ -135,23 +136,23 @@ struct ToolExecutor: Sendable {
         _ result: Result<String, any Error>,
         gate: CommitGate.State,
         stopRequested: Bool,
-        effect: ToolEffect
+        tool: any AgentTool
     ) -> ToolOutcome {
         switch result {
         case .success(let output):
             if gate == .committed {
                 return stopRequested ? .completedAfterStop(output) : .succeeded(output)
             }
-            if effect == .sideEffecting {
+            if tool.effect == .sideEffecting {
                 // A side-effecting tool that never committed may have performed its effect unguarded.
                 return .failed("contract violation: side-effecting tool returned without calling commit()")
             }
             return .succeeded(output)
         case .failure(let error):
             if gate == .committed {
-                return .failed("failed after its point of no return; the effect may be partial: \(error)")
+                return .failed("failed after its point of no return; the effect may be partial: \(tool.describe(error))")
             }
-            return .failed(String(describing: error))
+            return .failed(tool.describe(error))
         }
     }
 }
