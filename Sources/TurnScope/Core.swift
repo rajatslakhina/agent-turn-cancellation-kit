@@ -16,6 +16,19 @@ public enum StopReason: String, Sendable, Codable, Equatable, CaseIterable {
     case sessionClosed
 }
 
+extension StopReason {
+    /// How a stop is described to the model. `nil` means the reason is not known.
+    static func phrase(_ reason: StopReason?) -> String {
+        switch reason {
+        case .userStopped: return "the user stopped the turn"
+        case .superseded: return "the user sent a new message, which replaced this turn"
+        case .turnDeadline: return "the turn reached its time limit"
+        case .sessionClosed: return "the conversation was closed"
+        case nil: return "the turn was stopped"
+        }
+    }
+}
+
 /// Identifies one user turn inside one session. Turn numbers start at 1 and only grow.
 public struct TurnID: Hashable, Sendable, Codable, Comparable, CustomStringConvertible {
     public let rawValue: UInt64

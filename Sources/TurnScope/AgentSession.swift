@@ -17,10 +17,13 @@ public actor InMemoryTranscriptStore: TranscriptStore {
 }
 
 /// Writes checkpoints one at a time, newest wins. `submit` never blocks, so a slow store delays only
-/// persistence, never a turn. While a save is in flight, newer checkpoints replace each other and the
-/// newest is written next, so the store never ends up holding an older state than one already written.
+/// persistence, never a turn. Every checkpoint carries a sequence number reserved when its snapshot was
+/// built; one older than a checkpoint already accepted is dropped. While a save is in flight, newer
+/// checkpoints replace each other and the newest is written next, so the store never moves backwards.
 final class CheckpointWriter: Sendable {
     private struct State {
+        var nextSequence: UInt64 = 1
+        var newestAccepted: UInt64 = 0
         var pending: Transcript?
         var isWriting = false
         var idleWaiters: [CheckedContinuation<Void, Never>] = []
@@ -32,9 +35,20 @@ final class CheckpointWriter: Sendable {
         self.store = store
     }
 
-    func submit(_ transcript: Transcript) {
+    /// Reserves the sequence number for a snapshot about to be built.
+    func reserve() -> UInt64 {
+        state.withLock { s in
+            let sequence = s.nextSequence
+            s.nextSequence = s.nextSequence.incrementedSaturating
+            return sequence
+        }
+    }
+
+    func submit(_ transcript: Transcript, sequence: UInt64) {
         guard let store else { return }
         let startWriter = state.withLock { s -> Bool in
+            guard sequence > s.newestAccepted else { return false }  // built before one already accepted
+            s.newestAccepted = sequence
             s.pending = transcript
             guard !s.isWriting else { return false }
             s.isWriting = true
@@ -237,11 +251,14 @@ public actor AgentSession {
             let history = await session.transcript
             let record = await runner.run(
                 id: turnID, prompt: prompt, history: history, events: continuation, stopFlag: stopFlag,
-                checkpoint: { inProgress in
-                    var snapshot = history
-                    snapshot.append(inProgress, retainingAtMost: retained)
-                    writer.submit(snapshot)
-                }
+                checkpoint: CheckpointSink(
+                    reserve: { writer.reserve() },
+                    submit: { inProgress, sequence in
+                        var snapshot = history
+                        snapshot.append(inProgress, retainingAtMost: retained)
+                        writer.submit(snapshot, sequence: sequence)
+                    }
+                )
             )
             deadlineTimer.cancel()
             await session.finish(record)
@@ -295,6 +312,6 @@ public actor AgentSession {
         transcript.append(record, retainingAtMost: maxRetainedTurns)
         live[record.id] = nil
         if currentTurn == record.id { currentTurn = nil }
-        writer.submit(transcript)
+        writer.submit(transcript, sequence: writer.reserve())
     }
 }

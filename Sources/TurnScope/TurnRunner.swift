@@ -1,3 +1,11 @@
+/// Where a turn sends in-progress records. `reserve` hands out increasing sequence numbers; the writer
+/// drops a record whose number is lower than one it already accepted, so a snapshot built early but
+/// submitted late (a commit callback on a stalled thread) can never overwrite a newer one.
+struct CheckpointSink: Sendable {
+    let reserve: @Sendable () -> UInt64
+    let submit: @Sendable (TurnRecord, UInt64) -> Void
+}
+
 /// Runs one turn: stream → tools → stream … until the model stops asking for tools.
 ///
 /// It runs inside the turn's own task, so `Task.isCancelled` here means "this turn was stopped" and
@@ -13,15 +21,15 @@ struct TurnRunner: Sendable {
     let maxCharactersPerIteration: Int
     let maxToolResultCharacters: Int
 
-    /// - Parameter checkpoint: called (synchronously, without blocking) with the in-progress record at
-    ///   each moment worth persisting: when a tool commits and when each tool finishes.
+    /// - Parameter checkpoint: receives the in-progress record (without blocking) at each moment worth
+    ///   persisting: when a tool is dispatched, when it commits and when it finishes.
     func run(
         id: TurnID,
         prompt: String,
         history: Transcript,
         events: AsyncStream<TurnEvent>.Continuation,
         stopFlag: StopFlag,
-        checkpoint: @escaping @Sendable (TurnRecord) -> Void
+        checkpoint: CheckpointSink
     ) async -> TurnRecord {
         var record = TurnRecord(id: id, prompt: prompt)
         events.yield(.started)
@@ -32,10 +40,10 @@ struct TurnRunner: Sendable {
         }
         /// Fails the turn, answering every call of `iteration` that has no result yet, so the next request
         /// says the turn failed rather than (wrongly) that the user stopped it.
-        func failed(_ reason: String, _ iteration: IterationRecord) -> TurnRecord {
+        func failed(_ reason: String, _ iteration: IterationRecord, toolReason: String? = nil) -> TurnRecord {
             var iteration = iteration
             for call in iteration.toolCalls where iteration.results[call.id] == nil {
-                iteration.results[call.id] = .skipped(reason: "the turn failed before this tool ran (\(reason)).")
+                iteration.results[call.id] = .skipped(reason: "the turn failed before this tool ran (\(toolReason ?? reason)).")
             }
             record.iterations.append(iteration)
             return ended(.failed(reason))
@@ -72,6 +80,7 @@ struct TurnRunner: Sendable {
                             return failed("model reused tool_use id \(call.id)", iteration)
                         }
                         characters = characters.addingSaturating(call.input.count)
+                            .addingSaturating(call.name.count).addingSaturating(call.id.count)
                         guard characters <= maxCharactersPerIteration else {
                             return failed("model response exceeded \(maxCharactersPerIteration) characters", iteration)
                         }
@@ -88,7 +97,9 @@ struct TurnRunner: Sendable {
                     record.iterations.append(iteration)
                     return ended(stopped)
                 }
-                return failed("model stream failed: \(error)", iteration)
+                // The error's description stays in the turn outcome only; tool results get a fixed reason,
+            // because transport errors can carry URLs or tokens.
+            return failed("model stream failed: \(error)", iteration, toolReason: "the model response failed")
             }
 
             if !sawEnd {
@@ -106,25 +117,35 @@ struct TurnRunner: Sendable {
                 // Calls not reached are recorded as `.notStarted` by `IterationRecord.outcome(for:)`.
                 if Task.isCancelled { break }
                 guard let tool = tools[call.name] else {
-                    let outcome = ToolOutcome.failed("unknown tool \(call.name)")
+                    let outcome = ToolOutcome.failed("unknown tool \(call.name)").truncated(to: maxToolResultCharacters)
                     iteration.results[call.id] = outcome
                     events.yield(.toolFinished(call, outcome))
                     continue
                 }
-                let key = IdempotencyKey.resolve(sessionID: sessionID, turn: id, call: call)
+                let retryable = history.retryableKeys.merging(
+                    record.iterations.reduce(into: [:]) { $0.merge($1.retryableKeys) { _, later in later } }
+                ) { _, later in later }
+                let key = IdempotencyKey.resolve(sessionID: sessionID, turn: id, call: call, retryable: retryable)
                 iteration.dispatched[call.id] = key
+                iteration.dispatchedEffects[call.id] = tool.effect
                 events.yield(.toolStarted(call, tool.effect))
 
-                // What a checkpoint taken at the commit moment looks like: this iteration so far, with the
-                // call marked committed and no result. Recovery turns that into `.outcomeUnknown(key)`.
+                // Checkpoint at dispatch, so if the app dies while the tool runs, recovery knows it was running.
+                var dispatchedSnapshot = record
+                dispatchedSnapshot.iterations.append(iteration)
+                checkpoint.submit(dispatchedSnapshot, checkpoint.reserve())
+
+                // The checkpoint for the commit moment is built (and numbered) now, before the tool runs: the
+                // call marked committed, no result. Recovery turns that into `.outcomeUnknown(key)`.
                 var committedSnapshot = record
                 var committedIteration = iteration
                 committedIteration.committed.insert(call.id)
                 committedSnapshot.iterations.append(committedIteration)
                 let snapshot = committedSnapshot
+                let commitSequence = checkpoint.reserve()
                 let outcome = await executor.execute(call, tool: tool, idempotencyKey: key) {
                     events.yield(.toolCommitted(call))
-                    checkpoint(snapshot)
+                    checkpoint.submit(snapshot, commitSequence)
                 }
                 let recorded = outcome.truncated(to: maxToolResultCharacters)
                 iteration.results[call.id] = recorded
@@ -132,7 +153,7 @@ struct TurnRunner: Sendable {
 
                 var progress = record
                 progress.iterations.append(iteration)
-                checkpoint(progress)
+                checkpoint.submit(progress, checkpoint.reserve())
             }
 
             record.iterations.append(iteration)

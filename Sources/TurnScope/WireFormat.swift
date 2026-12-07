@@ -39,8 +39,13 @@ public enum WireViolation: Sendable, Equatable {
 /// unfinished tool calls therefore breaks the *next* turn, not this one. `messages(for:)` synthesizes a
 /// `tool_result` for every call, including calls that never ran, so stopping can never produce that request.
 public enum WireFormat {
-    /// Marker appended to assistant text that a stop cut off, so the model knows the answer is partial.
-    public static let interruptionMarker = "[Response interrupted: the user stopped this turn.]"
+    /// Marker appended to assistant text that a user's Stop cut off, so the model knows the answer is partial.
+    public static let interruptionMarker = interruptionMarker(for: .userStopped)
+
+    /// The marker for a response cut off for `reason` (a user tap, a new message, the time limit, a closed session).
+    public static func interruptionMarker(for reason: StopReason?) -> String {
+        "[Response interrupted: \(StopReason.phrase(reason)).]"
+    }
 
     public static func messages(for turns: [TurnRecord]) -> [WireMessage] {
         var messages: [WireMessage] = []
@@ -58,12 +63,14 @@ public enum WireFormat {
         }
 
         for turn in turns {
+            var stopReason: StopReason?
+            if case .stopped(let reason)? = turn.outcome { stopReason = reason }
             append(.user, [.text(turn.prompt)])
             for iteration in turn.iterations {
                 var assistant: [WireBlock] = []
                 if !iteration.text.isEmpty {
                     let text = iteration.interrupted
-                        ? iteration.text + "\n\n" + interruptionMarker
+                        ? iteration.text + "\n\n" + interruptionMarker(for: stopReason)
                         : iteration.text
                     assistant.append(.text(text))
                 }
@@ -74,7 +81,9 @@ public enum WireFormat {
 
                 let results: [WireBlock] = iteration.toolCalls.map { call in
                     let outcome = iteration.outcome(for: call)
-                    return .toolResult(toolUseID: call.id, content: outcome.toolResultContent, isError: outcome.isError)
+                    return .toolResult(
+                        toolUseID: call.id, content: outcome.toolResultContent(stoppedBy: stopReason), isError: outcome.isError
+                    )
                 }
                 append(.user, results)
             }

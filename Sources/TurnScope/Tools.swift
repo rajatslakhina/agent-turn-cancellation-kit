@@ -71,18 +71,22 @@ public struct ToolContext: Sendable {
     public func commit() throws { try gate.commit() }
 }
 
-/// Chooses the idempotency key for one call: the model's echoed `idempotency_key` if it belongs to this
-/// session, otherwise a fresh `<session>/<turn>/<tool_use id>` key.
+/// Chooses the idempotency key for one call.
+///
+/// A retry may reuse a key only if this session issued that key to an earlier call **of the same tool**
+/// whose outcome left its effect uncertain (interrupted, timed out with a key, unknown, or lost when the app
+/// was terminated). Those are exactly the results that hand the model a key. Any other echoed value is
+/// ignored and the call gets a fresh `<session>/<turn>/<tool_use id>` key, so a confused or prompt-injected
+/// model cannot make a new write look like a duplicate of an unrelated one.
 enum IdempotencyKey {
     static let inputField = "idempotency_key"
-    static let maximumLength = 256
 
-    static func resolve(sessionID: String, turn: TurnID, call: ToolCall) -> String {
+    /// - Parameter retryable: keys this session issued to calls with an uncertain outcome, mapped to the tool name.
+    static func resolve(sessionID: String, turn: TurnID, call: ToolCall, retryable: [String: String]) -> String {
         let generated = "\(sessionID)/\(turn.rawValue)/\(call.id)"
         guard let object = try? JSONSerialization.jsonObject(with: Data(call.input.utf8)) as? [String: Any],
               let echoed = object[inputField] as? String,
-              echoed.count <= maximumLength,
-              echoed.hasPrefix("\(sessionID)/")
+              retryable[echoed] == call.name
         else { return generated }
         return echoed
     }
@@ -160,8 +164,14 @@ public enum ToolOutcome: Sendable, Codable, Equatable {
     /// after the app was terminated mid-turn).
     case skipped(reason: String)
 
-    /// The `tool_result` content sent to the model on the next request.
-    public var toolResultContent: String {
+    /// The `tool_result` content sent to the model on the next request, for a turn stopped for an unstated
+    /// reason. `WireFormat` uses `toolResultContent(stoppedBy:)` with the turn's actual reason.
+    public var toolResultContent: String { toolResultContent(stoppedBy: nil) }
+
+    /// The `tool_result` content, worded for why the turn stopped (a user tap, a new message, the time limit,
+    /// or the session closing), so the model is never told "the user stopped" when nobody did.
+    public func toolResultContent(stoppedBy reason: StopReason?) -> String {
+        let why = StopReason.phrase(reason)
         switch self {
         case .succeeded(let output):
             return output
@@ -173,21 +183,30 @@ public enum ToolOutcome: Sendable, Codable, Equatable {
             return "Cancelled: the tool exceeded its deadline. The request may have reached the server. "
                 + IdempotencyKey.retryInstruction(key)
         case .discarded:
-            return "Cancelled: the user stopped the turn. This read-only tool had no effect."
+            return "Cancelled: \(why). This read-only tool had no effect."
         case .interrupted(let key):
-            return "Interrupted: the user stopped the turn. The request may have reached the server. "
+            return "Interrupted: \(why). The request may have reached the server. "
                 + IdempotencyKey.retryInstruction(key)
         case .abandonedBeforeCommit:
-            return "Not performed: the user stopped the turn before this action's point of no return. It had no effect."
+            return "Not performed: \(why) before this action's point of no return. It had no effect."
         case .completedAfterStop(let output):
             return "Completed before the stop took effect (it had already passed its point of no return): \(output)"
         case .outcomeUnknown(let key):
             return "Unknown: the action passed its point of no return and did not report back. Check whether it "
                 + "happened before retrying; a retry must include \"\(IdempotencyKey.inputField)\": \"\(key)\" in its input."
         case .notStarted:
-            return "Not run: the user stopped the turn before this tool was called."
+            return "Not run: \(why) before this tool was called."
         case .skipped(let reason):
             return "Not run: \(reason)"
+        }
+    }
+
+    /// The idempotency key this outcome hands to the model for a retry, if any.
+    var retryKey: String? {
+        switch self {
+        case .interrupted(let key), .outcomeUnknown(let key): return key
+        case .timedOut(let key): return key
+        default: return nil
         }
     }
 

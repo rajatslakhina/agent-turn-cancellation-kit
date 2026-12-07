@@ -61,8 +61,27 @@ public struct Transcript: Sendable, Codable, Equatable {
             return .skipped(reason: "the app stopped before this tool was called.")
         }
         if iteration.committed.contains(call.id) { return .outcomeUnknown(idempotencyKey: key) }
-        return .skipped(reason: "the app stopped while this tool was running, before any point of no return. "
-            + "If it writes data, check for a write with idempotency key \(key) before retrying.")
+        switch iteration.dispatchedEffects[call.id] {
+        case .pure:
+            return .skipped(reason: "the app stopped while this read-only tool was running. It had no effect.")
+        case .idempotent:
+            return .skipped(reason: "the app stopped while this tool was running. The request may have reached the server. "
+                + IdempotencyKey.retryInstruction(key))
+        case .sideEffecting, nil:
+            // Checkpoints are saved asynchronously, so the commit may have happened after the last saved one.
+            return .skipped(reason: "the app stopped while this action was running. The last saved checkpoint shows no "
+                + "point of no return, but it may have been reached after that. Check for a write with idempotency key "
+                + "\(key) before retrying, and pass \"\(IdempotencyKey.inputField)\": \"\(key)\" in the retry's input.")
+        }
+    }
+
+    /// Keys this transcript has handed to the model for a retry, mapped to the tool each was issued for.
+    var retryableKeys: [String: String] {
+        var keys: [String: String] = [:]
+        for turn in turns {
+            for iteration in turn.iterations { keys.merge(iteration.retryableKeys) { _, later in later } }
+        }
+        return keys
     }
 }
 
@@ -100,6 +119,8 @@ public struct IterationRecord: Sendable, Codable, Equatable {
     public internal(set) var results: [String: ToolOutcome] = [:]
     /// Calls that were handed to their tool, with the idempotency key each one used.
     public internal(set) var dispatched: [String: String] = [:]
+    /// The effect class of each dispatched call, so recovery can word an unfinished call honestly.
+    public internal(set) var dispatchedEffects: [String: ToolEffect] = [:]
     /// Calls that passed their point of no return while still running. Set in the checkpoint written at the
     /// commit moment; `Transcript.recoveringUnfinishedTurns()` turns such a call into `.outcomeUnknown`.
     public internal(set) var committed: Set<String> = []
@@ -107,8 +128,9 @@ public struct IterationRecord: Sendable, Codable, Equatable {
     public init(
         text: String = "", interrupted: Bool = false,
         toolCalls: [ToolCall] = [], results: [String: ToolOutcome] = [:],
-        dispatched: [String: String] = [:], committed: Set<String> = []
+        dispatched: [String: String] = [:], dispatchedEffects: [String: ToolEffect] = [:], committed: Set<String> = []
     ) {
+        self.dispatchedEffects = dispatchedEffects
         self.text = text
         self.interrupted = interrupted
         self.toolCalls = toolCalls
@@ -120,5 +142,20 @@ public struct IterationRecord: Sendable, Codable, Equatable {
     /// The recorded outcome, or `.notStarted` for a call the turn never reached.
     public func outcome(for call: ToolCall) -> ToolOutcome {
         results[call.id] ?? .notStarted
+    }
+
+    /// Keys from this iteration that were handed to the model for a retry: calls whose outcome carries a key,
+    /// and non-pure calls recovered after the app was terminated mid-call.
+    var retryableKeys: [String: String] {
+        var keys: [String: String] = [:]
+        for call in toolCalls {
+            guard let key = dispatched[call.id], let outcome = results[call.id] else { continue }
+            if outcome.retryKey == key {
+                keys[key] = call.name
+            } else if case .skipped = outcome, dispatchedEffects[call.id] != .pure {
+                keys[key] = call.name
+            }
+        }
+        return keys
     }
 }

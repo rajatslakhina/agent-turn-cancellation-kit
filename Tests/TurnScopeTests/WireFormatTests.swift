@@ -20,8 +20,8 @@ final class WireFormatTests: XCTestCase {
         XCTAssertEqual(messages.count, 3)
         guard messages.count == 3 else { return }
         XCTAssertEqual(messages[2].content, [
-            .toolResult(toolUseID: "a", content: ToolOutcome.discarded.toolResultContent, isError: true),
-            .toolResult(toolUseID: "b", content: ToolOutcome.notStarted.toolResultContent, isError: true),
+            .toolResult(toolUseID: "a", content: "Cancelled: the user stopped the turn. This read-only tool had no effect.", isError: true),
+            .toolResult(toolUseID: "b", content: "Not run: the user stopped the turn before this tool was called.", isError: true),
         ])
         XCTAssertEqual(WireFormat.violations(in: messages), [])
     }
@@ -51,10 +51,18 @@ final class WireFormatTests: XCTestCase {
         XCTAssertEqual(WireFormat.violations(in: messages), [])
     }
 
-    func testInterruptedTextCarriesTheInterruptionMarker() {
-        let turn = TurnRecord(id: TurnID(1), prompt: "p", iterations: [IterationRecord(text: "Half an ans", interrupted: true)])
-        let messages = WireFormat.messages(for: [turn])
-        XCTAssertEqual(messages.last?.content, [.text("Half an ans\n\n" + WireFormat.interruptionMarker)])
+    func testInterruptedTextCarriesAMarkerWordedForTheStopReason() {
+        for (reason, phrase) in [(StopReason.userStopped, "the user stopped the turn"),
+                                 (.superseded, "the user sent a new message, which replaced this turn"),
+                                 (.turnDeadline, "the turn reached its time limit"),
+                                 (.sessionClosed, "the conversation was closed")] {
+            let turn = TurnRecord(id: TurnID(1), prompt: "p",
+                                  iterations: [IterationRecord(text: "Half an ans", interrupted: true)],
+                                  outcome: .stopped(reason))
+            XCTAssertEqual(WireFormat.messages(for: [turn]).last?.content,
+                           [.text("Half an ans\n\n[Response interrupted: \(phrase).]")])
+        }
+        XCTAssertEqual(WireFormat.interruptionMarker, "[Response interrupted: the user stopped the turn.]")
     }
 
     func testCompleteTextHasNoInterruptionMarker() {

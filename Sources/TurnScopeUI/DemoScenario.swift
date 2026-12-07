@@ -3,6 +3,7 @@ import TurnScope
 
 /// Counts the side effects the demo tools *actually* performed, independent of what the transcript says.
 /// The demo shows both, so you can check that the `tool_result` the model receives matches reality.
+/// A demo tool records its effect here. It has no backend, so it does not deduplicate by idempotency key.
 public final class EffectLedger: Sendable {
     private let counts = Mutex<[String: Int]>([:])
     public init() {}
@@ -66,6 +67,16 @@ public enum DemoScenario {
     public static let searchTool = "search_restaurants"
     public static let holdTool = "hold_table"
     public static let inviteTool = "send_invites"
+
+    /// The class of each demo tool, for showing calls that were never dispatched.
+    public static func effect(of toolName: String) -> ToolEffect? {
+        switch toolName {
+        case searchTool: return .pure
+        case holdTool: return .idempotent
+        case inviteTool: return .sideEffecting
+        default: return nil
+        }
+    }
 
     /// - Parameter slowSearch: makes `search_restaurants` take 6 s against its 4 s deadline, so it times out.
     public static func tools(

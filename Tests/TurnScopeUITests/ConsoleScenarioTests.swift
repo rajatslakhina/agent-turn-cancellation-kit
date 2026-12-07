@@ -20,7 +20,8 @@ final class ConsoleScenarioTests: XCTestCase {
         var configuration = AgentSession.Configuration()
         configuration.postCommitGrace = grace
         let model = AgentConsoleModel(options: options, configuration: configuration, clock: ScaledClock())
-        model.send(DemoScenario.firstPrompt)
+        model.autoStartOnce()
+        model.autoStartOnce()  // a second appearance of the view must not send the prompt again
         let start = ContinuousClock.now
         while !done(model), ContinuousClock.now - start < .seconds(10) {
             try? await Task.sleep(for: .milliseconds(5))
@@ -36,6 +37,12 @@ final class ConsoleScenarioTests: XCTestCase {
 
     private func finished(_ count: Int) -> @MainActor (AgentConsoleModel) -> Bool {
         { $0.turns.count == count && $0.turns.allSatisfy { $0.outcome != nil } && !$0.isRunning }
+    }
+
+    func testAutoStartSendsThePromptOnlyOnce() async {
+        let model = await run(ConsoleOptions(), until: finished(1))
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.turns.count, 1)
     }
 
     func testStopAfterCommitLetsTheInviteFinishAndTheFollowUpQuotesIt() async {
@@ -70,7 +77,7 @@ final class ConsoleScenarioTests: XCTestCase {
     func testStopDuringStreamKeepsTheCutOffText() async {
         let model = await run(ConsoleOptions(autoStop: .duringStream), until: finished(1))
         XCTAssertEqual(model.turns.first?.outcome, .stopped(.userStopped))
-        XCTAssertEqual(model.turns.first?.textCutOff, true)
+        XCTAssertEqual(model.turns.first?.textCutOff, true, "read from the transcript's `interrupted` flag")
         XCTAssertNil(tool(DemoScenario.searchTool, in: model.turns.first))
     }
 
@@ -83,7 +90,9 @@ final class ConsoleScenarioTests: XCTestCase {
         let model = await run(ConsoleOptions(autoStop: .duringHold), until: finished(1))
         XCTAssertEqual(tool(DemoScenario.holdTool, in: model.turns.first)?.outcome,
                        .interrupted(idempotencyKey: "demo/1/toolu_2"))
-        XCTAssertEqual(tool(DemoScenario.inviteTool, in: model.turns.first)?.outcome, nil, "never dispatched")
+        let invite = tool(DemoScenario.inviteTool, in: model.turns.first)
+        XCTAssertEqual(invite?.outcome, .notStarted, "never dispatched, shown as a NOT RUN row")
+        XCTAssertEqual(invite?.effect, .sideEffecting)
         XCTAssertEqual(model.violations, [], "the undispatched send_invites still gets a tool_result")
     }
 

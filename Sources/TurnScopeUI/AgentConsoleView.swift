@@ -16,10 +16,19 @@ public struct AgentConsoleView: View {
     private let autoStart: Bool
     private static let bottomID = "bottom"
 
-    public init(options: ConsoleOptions, autoStart: Bool, pane: Pane, configuration: AgentSession.Configuration) {
-        _model = State(initialValue: AgentConsoleModel(options: options, configuration: configuration))
+    /// - Parameter model: owned by the caller (typically the `App`), so re-creating this view never
+    ///   creates a second session.
+    public init(model: AgentConsoleModel, autoStart: Bool, pane: Pane) {
+        _model = State(initialValue: model)
         _pane = State(initialValue: pane)
         self.autoStart = autoStart
+    }
+
+    /// Kept from v2.0 so existing callers still compile. It builds a new model (and session) each time the
+    /// view is initialized; prefer `init(model:autoStart:pane:)` with a model the app owns.
+    @available(*, deprecated, message: "Pass a model your App owns: init(model:autoStart:pane:)")
+    public init(options: ConsoleOptions, autoStart: Bool, pane: Pane, configuration: AgentSession.Configuration) {
+        self.init(model: AgentConsoleModel(options: options, configuration: configuration), autoStart: autoStart, pane: pane)
     }
 
     public var body: some View {
@@ -76,7 +85,7 @@ public struct AgentConsoleView: View {
         }
         .task {
             if autoStart {
-                model.send(DemoScenario.firstPrompt)
+                model.autoStartOnce()
                 draft = ""
             }
         }
@@ -146,6 +155,11 @@ private struct TurnCard: View {
     let turn: TurnViewState
     let isRunning: Bool
 
+    private var stopReason: StopReason? {
+        if case .stopped(let reason)? = turn.outcome { return reason }
+        return turn.stopReason
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -161,7 +175,7 @@ private struct TurnCard: View {
             ForEach(turn.items) { item in
                 switch item {
                 case .text(_, let text): Text(text).font(.subheadline)
-                case .tool(let tool): ToolRow(tool: tool)
+                case .tool(let tool): ToolRow(tool: tool, stopReason: stopReason)
                 }
             }
             if turn.textCutOff {
@@ -210,6 +224,7 @@ private struct OutcomeBadge: View {
 
 private struct ToolRow: View {
     let tool: ToolRowState
+    let stopReason: StopReason?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -220,11 +235,14 @@ private struct ToolRow: View {
                 if tool.committed {
                     Text("COMMITTED").font(.caption2.weight(.bold)).foregroundStyle(.purple)
                 }
+                if tool.outcome == .notStarted {
+                    Text("NOT RUN").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+                }
                 Spacer()
                 if tool.outcome == nil { ProgressView().controlSize(.small) }
             }
             if let outcome = tool.outcome {
-                Text(outcome.toolResultContent)
+                Text(outcome.toolResultContent(stoppedBy: stopReason))
                     .font(.caption)
                     .foregroundStyle(outcome.isError ? Color.orange : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)

@@ -68,6 +68,7 @@ public final class AgentConsoleModel {
     private let ledger: EffectLedger
     private let clock: any TurnClock
     private var didAutoStop = false
+    private var didAutoStart = false
 
     public init(options: ConsoleOptions, configuration: AgentSession.Configuration, clock: any TurnClock = SystemTurnClock()) {
         let ledger = EffectLedger()
@@ -96,6 +97,13 @@ public final class AgentConsoleModel {
         Task { await start(prompt) }
     }
 
+    /// Sends the scripted first prompt, at most once per model, however often the view appears.
+    public func autoStartOnce() {
+        guard !didAutoStart else { return }
+        didAutoStart = true
+        send(DemoScenario.firstPrompt)
+    }
+
     public func stop() {
         guard let turn = runningTurn else { return }
         Task { await session.stop(turn) }
@@ -118,7 +126,7 @@ public final class AgentConsoleModel {
         turns.append(TurnViewState(id: handle.id, prompt: prompt))
         runningTurn = handle.id
         var deltas = 0
-        var streaming = false  // a response is mid-stream (text arrived, no tool started since)
+        var streaming = false  // live hint only; the final cut-off flag comes from the transcript (`reconcile`)
 
         for await event in handle.events {
             guard let index = turns.lastIndex(where: { $0.id == handle.id }) else { continue }
@@ -154,14 +162,15 @@ public final class AgentConsoleModel {
             case .stopRequested(let reason):
                 turns[index].stopReason = reason
             case .ended(let outcome):
-                if case .stopped = outcome, streaming { turns[index].textCutOff = true }
                 turns[index].outcome = outcome
             }
             refreshLedger()
         }
+        _ = streaming
 
         if runningTurn == handle.id { runningTurn = nil }
         await refreshRequest()
+        reconcile(handle.id)
 
         guard case .stopped = turns.last?.outcome, options.autoStop != .off else { return }
         if options.followUp, !turns.contains(where: { $0.prompt == DemoScenario.followUpPrompt }) {
@@ -194,8 +203,27 @@ public final class AgentConsoleModel {
         turns[index].items[itemIndex] = .tool(tool)
     }
 
+    /// After a turn ends, align the view with the recorded turn: whether its text was cut off comes from the
+    /// transcript (a stop after the model's `.end` does not cut anything off), and calls the model requested
+    /// but the turn never dispatched get a row showing the `tool_result` the model will receive for them.
+    private func reconcile(_ turnID: TurnID) {
+        guard let record = lastTranscript?.turns.first(where: { $0.id == turnID }),
+              let index = turns.lastIndex(where: { $0.id == turnID }) else { return }
+        turns[index].textCutOff = record.iterations.contains(where: \.interrupted)
+        for iteration in record.iterations {
+            for call in iteration.toolCalls where !turns[index].items.contains(where: { $0.id == "tool-\(call.id)" }) {
+                var row = ToolRowState(id: call.id, name: call.name, effect: DemoScenario.effect(of: call.name))
+                row.outcome = iteration.outcome(for: call)
+                turns[index].items.append(.tool(row))
+            }
+        }
+    }
+
+    private var lastTranscript: Transcript?
+
     private func refreshRequest() async {
         let transcript = await session.transcript
+        lastTranscript = transcript
         nextRequest = transcript.wireMessages
         violations = WireFormat.violations(in: nextRequest)
         refreshLedger()
