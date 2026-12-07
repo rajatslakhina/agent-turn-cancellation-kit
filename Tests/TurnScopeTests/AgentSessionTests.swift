@@ -448,6 +448,40 @@ final class AgentSessionTests: XCTestCase {
         XCTAssertEqual(result, .succeeded(String(repeating: "x", count: 10) + " … [truncated 40 characters]"))
     }
 
+    func testToolCallIDAndNameCountTowardTheResponseSizeLimit() async throws {
+        let longName = String(repeating: "n", count: 20)
+        let model = ClosureModel { _, continuation in
+            continuation.yield(.toolUse(ToolCall(id: "a", name: longName, input: "")))  // empty input
+        }
+        let nameSession = session(model) { $0.maxCharactersPerIteration = 10 }
+        let outcome = await (try await nameSession.send("x")).outcome
+        XCTAssertEqual(outcome, .failed("model response exceeded 10 characters"))
+        let longID = String(repeating: "i", count: 20)
+        let idModel = ClosureModel { _, continuation in
+            continuation.yield(.toolUse(ToolCall(id: longID, name: "t", input: "")))
+        }
+        let idSession = session(idModel) { $0.maxCharactersPerIteration = 10 }
+        let idOutcome = await (try await idSession.send("x")).outcome
+        XCTAssertEqual(idOutcome, .failed("model response exceeded 10 characters"))
+    }
+
+    func testUnknownToolMessageIsTruncatedToTheOutputLimit() async throws {
+        let longName = String(repeating: "u", count: 5_000)
+        let model = ClosureModel { request, continuation in
+            if request.iterationIndex == 0 { continuation.yield(.toolUse(ToolCall(id: "a", name: longName, input: ""))) }
+        }
+        let session = session(model) {
+            $0.maxCharactersPerIteration = 1_000_000
+            $0.maxToolResultCharacters = 10
+        }
+        _ = await (try await session.send("x")).outcome
+        guard case .failed(let message)? = await session.transcript.turns.first?.iterations.first?.results["a"] else {
+            return XCTFail("expected .failed")
+        }
+        XCTAssertTrue(message.contains("[truncated"), message)
+        XCTAssertLessThan(message.count, 60)
+    }
+
     func testToolInputCountsTowardTheResponseSizeLimit() async throws {
         let model = ClosureModel { _, continuation in
             continuation.yield(.toolUse(ToolCall(id: "a", name: "t", input: String(repeating: "y", count: 20))))

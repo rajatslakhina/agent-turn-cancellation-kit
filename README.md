@@ -183,7 +183,7 @@ struct MessagesClient: ModelClient {
 
 ## Tests that would fail against a broken implementation
 
-`swift test` runs 101 XCTest tests: 88 in `TurnScopeTests` and 13 in `TurnScopeUITests`. The claims above rest on these:
+`swift test` runs 103 XCTest tests: 90 in `TurnScopeTests` and 13 in `TurnScopeUITests`. The claims above rest on these:
 
 - **Stop then send again.** `testStoppingATurnLeavesTheSessionAndTheCallerUsableForTheNextTurn` stops turn 1 and sends turn 2. `testTheSameCheckFailsForASessionThatStopsByCancellingItsOwnLoop` runs the same check against a deliberately broken session that cancels its own loop task, and asserts that it fails.
 - **The validator catches the bug.** `testValidatorCatchesTheNaiveStopThatDropsUnfinishedToolCalls` removes one synthesized `tool_result` and asserts that the validator reports it.
@@ -200,11 +200,11 @@ struct MessagesClient: ModelClient {
 
 ## Verification
 
-What was verified for v2.1.8, and how:
+What was verified for v2.1.9, and how:
 
 - **Locally** (Xcode 27.2, Swift 6.4.2, macOS 27.2):
   - `rm -rf .build && swift build -Xswiftc -warnings-as-errors`: 0 warnings, 0 errors.
-  - `swift test -Xswiftc -warnings-as-errors`: 101 tests, 0 failures, three consecutive runs.
+  - `swift test -Xswiftc -warnings-as-errors`: 103 tests, 0 failures, three consecutive runs.
   - `xcodebuild -scheme TurnScope-Package -destination 'generic/platform=iOS Simulator' build`: succeeded.
 - **Mutation checks.** These were run on scratch copies and not shipped. Dropping the synthesized `tool_result`s, treating every stop as pre-commit, removing `SystemTurnClock`'s clamp, and letting a no-effect retry close a key each make tests fail or crash.
 - **CI** (the badge above; history on the Actions tab). On every push to `main`, the `macos-26` runner runs `swift build` and `swift test` with warnings as errors, and builds the package for the generic iOS Simulator destination.
@@ -215,7 +215,7 @@ What was verified for v2.1.8, and how:
 Swift 6 language mode (`swift-tools-version: 6.0`), iOS 18+ / macOS 15+ (for `Synchronization.Mutex`).
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/agent-turn-cancellation-kit.git", from: "2.1.8")
+.package(url: "https://github.com/rajatslakhina/agent-turn-cancellation-kit.git", from: "2.1.9")
 ```
 
 ## License
