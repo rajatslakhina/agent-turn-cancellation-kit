@@ -67,7 +67,7 @@ struct TurnRunner: Sendable {
             if Task.isCancelled { return ended(stopped) }
 
             var iteration = IterationRecord()
-            var characters = 0  // assistant text plus tool inputs, so neither can grow without bound
+            var characters = 0  // assistant text plus each tool call's id, name and input, so none can grow without bound
             var sawEnd = false
             let request = ModelRequest(messages: WireFormat.messages(for: history.turns + [record]))
 

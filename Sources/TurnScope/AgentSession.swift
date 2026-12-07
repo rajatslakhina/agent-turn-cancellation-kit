@@ -121,7 +121,7 @@ public actor AgentSession {
         public var maxIterationsPerTurn: Int = 8
         /// Tool calls per model response before the turn fails. Clamped to 1 ... 128.
         public var maxToolCallsPerIteration: Int = 16
-        /// Characters per model response (assistant text plus tool inputs) before the turn fails.
+        /// Characters per model response (assistant text plus each tool call's id, name and input) before the turn fails.
         /// Clamped to 1 ... 1,000,000.
         public var maxCharactersPerIteration: Int = 100_000
         /// Characters kept from each tool's output or error text; the rest is cut. Clamped to 1 ... 1,000,000.
