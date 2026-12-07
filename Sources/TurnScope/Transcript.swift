@@ -20,8 +20,9 @@ public struct Transcript: Sendable, Codable, Equatable {
     /// The Messages-API-shaped history the next request would carry.
     public var wireMessages: [WireMessage] { WireFormat.messages(for: turns) }
 
-    /// Real-world effects an app may need to surface, reconcile or compensate: calls that completed after
-    /// a stop, and calls whose outcome is unknown (including those recovered after the app was terminated).
+    /// Real-world effects an app may need to surface, reconcile or compensate: calls that completed after a
+    /// stop, calls whose outcome is unknown, and writing calls (idempotent or side-effecting) that were still
+    /// running when the app was terminated, as recovered by `recoveringUnfinishedTurns()`.
     public var effectsNeedingAttention: [EffectNeedingAttention] {
         turns.flatMap { turn in
             turn.iterations.flatMap { iteration in
@@ -29,6 +30,8 @@ public struct Transcript: Sendable, Codable, Equatable {
                     let outcome = iteration.outcome(for: call)
                     switch outcome {
                     case .completedAfterStop, .outcomeUnknown:
+                        return EffectNeedingAttention(turn: turn.id, call: call, outcome: outcome)
+                    case .skipped where iteration.wasRunningWrite(call):
                         return EffectNeedingAttention(turn: turn.id, call: call, outcome: outcome)
                     default:
                         return nil
@@ -75,11 +78,24 @@ public struct Transcript: Sendable, Codable, Equatable {
         }
     }
 
-    /// Keys this transcript has handed to the model for a retry, mapped to the tool each was issued for.
-    var retryableKeys: [String: String] {
+    /// Keys still open for a retry, mapped to the tool each was issued for. A key opens when a result hands it
+    /// to the model (an uncertain outcome) and closes once a call that used it ends with a definite one, so a
+    /// later, different request can't reuse a key whose retry already succeeded.
+    var retryableKeys: [String: String] { Self.retryableKeys(in: turns) }
+
+    static func retryableKeys(in turns: [TurnRecord]) -> [String: String] {
         var keys: [String: String] = [:]
         for turn in turns {
-            for iteration in turn.iterations { keys.merge(iteration.retryableKeys) { _, later in later } }
+            for iteration in turn.iterations {
+                for call in iteration.toolCalls {
+                    guard let key = iteration.dispatched[call.id], let outcome = iteration.results[call.id] else { continue }
+                    if iteration.handsOutRetryKey(for: call) {
+                        keys[key] = call.name
+                    } else if outcome.isDefinite {
+                        keys[key] = nil
+                    }
+                }
+            }
         }
         return keys
     }
@@ -114,6 +130,8 @@ public struct IterationRecord: Sendable, Codable, Equatable {
     public internal(set) var text: String = ""
     /// `true` if a stop cut the response off before the model's `.end` event.
     public internal(set) var interrupted: Bool = false
+    /// `true` if the turn failed during this response (a transport error or a limit), so its text may be partial.
+    public internal(set) var failed: Bool = false
     public internal(set) var toolCalls: [ToolCall] = []
     /// Keyed by `ToolCall.id`. A call with no entry was never dispatched; see `outcome(for:)`.
     public internal(set) var results: [String: ToolOutcome] = [:]
@@ -144,18 +162,38 @@ public struct IterationRecord: Sendable, Codable, Equatable {
         results[call.id] ?? .notStarted
     }
 
-    /// Keys from this iteration that were handed to the model for a retry: calls whose outcome carries a key,
-    /// and non-pure calls recovered after the app was terminated mid-call.
-    var retryableKeys: [String: String] {
-        var keys: [String: String] = [:]
-        for call in toolCalls {
-            guard let key = dispatched[call.id], let outcome = results[call.id] else { continue }
-            if outcome.retryKey == key {
-                keys[key] = call.name
-            } else if case .skipped = outcome, dispatchedEffects[call.id] != .pure {
-                keys[key] = call.name
-            }
+    /// Whether this call's result handed the model an idempotency key for a retry: an outcome that carries
+    /// its key, or a writing call recovered after the app was terminated mid-call.
+    func handsOutRetryKey(for call: ToolCall) -> Bool {
+        guard let key = dispatched[call.id], let outcome = results[call.id] else { return false }
+        if outcome.retryKey == key { return true }
+        return wasRunningWrite(call)
+    }
+
+    /// A non-pure call that was dispatched and then lost its result to app termination (`.skipped` is the only
+    /// outcome a dispatched call can get without finishing; failed turns skip only calls never dispatched).
+    func wasRunningWrite(_ call: ToolCall) -> Bool {
+        guard dispatched[call.id] != nil, dispatchedEffects[call.id] != .pure, case .skipped? = results[call.id] else {
+            return false
         }
-        return keys
+        return true
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case text, interrupted, failed, toolCalls, results, dispatched, dispatchedEffects, committed
+    }
+
+    /// Tolerant decoding: fields added after v2.0 (`dispatchedEffects`, `failed`) default when absent, so a
+    /// checkpoint written by an older version still restores after an upgrade.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
+        interrupted = try container.decodeIfPresent(Bool.self, forKey: .interrupted) ?? false
+        failed = try container.decodeIfPresent(Bool.self, forKey: .failed) ?? false
+        toolCalls = try container.decodeIfPresent([ToolCall].self, forKey: .toolCalls) ?? []
+        results = try container.decodeIfPresent([String: ToolOutcome].self, forKey: .results) ?? [:]
+        dispatched = try container.decodeIfPresent([String: String].self, forKey: .dispatched) ?? [:]
+        dispatchedEffects = try container.decodeIfPresent([String: ToolEffect].self, forKey: .dispatchedEffects) ?? [:]
+        committed = try container.decodeIfPresent(Set<String>.self, forKey: .committed) ?? []
     }
 }

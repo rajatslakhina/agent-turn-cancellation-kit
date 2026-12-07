@@ -142,14 +142,6 @@ final class ManualClock: TurnClock {
     }
 }
 
-/// A clock whose sleeps return at once (still honouring cancellation).
-struct InstantClock: TurnClock {
-    func sleep(for duration: Duration) async throws {
-        try Task.checkCancellation()
-        await Task.yield()
-    }
-}
-
 /// A model driven by a closure, recording every request it receives. After the closure returns it yields
 /// `.end` (unless `endsResponses` is false, to model a transport that drops the stream silently).
 final class ClosureModel: ModelClient {
@@ -238,7 +230,6 @@ final class EventLog: Sendable {
 
 extension TurnEvent {
     var isTextDelta: Bool { if case .textDelta = self { true } else { false } }
-    var isToolStarted: Bool { if case .toolStarted = self { true } else { false } }
     var isToolCommitted: Bool { if case .toolCommitted = self { true } else { false } }
     var isEnded: Bool { if case .ended = self { true } else { false } }
 }

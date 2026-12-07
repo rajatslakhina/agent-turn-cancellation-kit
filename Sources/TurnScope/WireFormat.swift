@@ -42,6 +42,9 @@ public enum WireFormat {
     /// Marker appended to assistant text that a user's Stop cut off, so the model knows the answer is partial.
     public static let interruptionMarker = interruptionMarker(for: .userStopped)
 
+    /// Marker appended to text from a response during which the turn failed, so the model knows it may be partial.
+    public static let failureMarker = "[Response failed before it finished.]"
+
     /// The marker for a response cut off for `reason` (a user tap, a new message, the time limit, a closed session).
     public static func interruptionMarker(for reason: StopReason?) -> String {
         "[Response interrupted: \(StopReason.phrase(reason)).]"
@@ -71,7 +74,7 @@ public enum WireFormat {
                 if !iteration.text.isEmpty {
                     let text = iteration.interrupted
                         ? iteration.text + "\n\n" + interruptionMarker(for: stopReason)
-                        : iteration.text
+                        : iteration.failed ? iteration.text + "\n\n" + failureMarker : iteration.text
                     assistant.append(.text(text))
                 }
                 for call in iteration.toolCalls {

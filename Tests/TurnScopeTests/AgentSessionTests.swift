@@ -1,3 +1,4 @@
+import Foundation
 import Synchronization
 import XCTest
 @testable import TurnScope
@@ -332,7 +333,11 @@ final class AgentSessionTests: XCTestCase {
         XCTAssertEqual(outcome, .failed("model stream failed: Dropped()"))
         let iteration = await session.transcript.turns.first?.iterations.first
         XCTAssertEqual(iteration?.text, "Partial")
-        XCTAssertEqual(iteration?.interrupted, false)
+        XCTAssertEqual(iteration?.interrupted, false, "not a stop")
+        XCTAssertEqual(iteration?.failed, true)
+        let wire = await session.transcript.wireMessages
+        XCTAssertEqual(wire.last?.content, [.text("Partial\n\n" + WireFormat.failureMarker)],
+                       "the model is told the half answer is not complete")
     }
 
     func testStoreReceivesACheckpointThatIncludesTheStoppedTurn() async throws {
@@ -743,6 +748,85 @@ final class AgentSessionTests: XCTestCase {
         await writer.waitUntilIdle()
         let saved = await store.latest?.turns.first?.prompt
         XCTAssertEqual(saved, "newer")
+    }
+
+    // MARK: - Round-3 guarantees
+
+    /// A checkpoint written by v2.0.1 (frozen JSON, produced by that tag's code) must still restore.
+    func testCheckpointWrittenByV2_0_1StillRestores() async throws {
+        let fixture = #"""
+        {"turns":[{"id":{"rawValue":1},"iterations":[{"committed":[],"dispatched":{"toolu_2":"s\/1\/toolu_2"},"interrupted":false,"results":{"toolu_2":{"interrupted":{"idempotencyKey":"s\/1\/toolu_2"}}},"text":"Holding.","toolCalls":[{"id":"toolu_2","input":"{}","name":"hold_table"}]}],"outcome":{"stopped":{"_0":"userStopped"}},"prompt":"first"},{"id":{"rawValue":2},"iterations":[{"committed":["toolu_1"],"dispatched":{"toolu_1":"s\/2\/toolu_1"},"interrupted":false,"results":{},"text":"Sending.","toolCalls":[{"id":"toolu_1","input":"{}","name":"send_invites"}]}],"prompt":"second"}]}
+        """#
+        let decoded = try JSONDecoder().decode(Transcript.self, from: Data(fixture.utf8))
+        XCTAssertEqual(decoded.turns.count, 2)
+        XCTAssertEqual(decoded.turns.first?.iterations.first?.dispatchedEffects, [:])
+        let model = ClosureModel { _, continuation in continuation.yield(.textDelta("ok")) }
+        let restored = AgentSession(id: "s", model: model, tools: [], restoring: decoded)
+        let recovered = await restored.transcript
+        XCTAssertEqual(recovered.turns.last?.iterations.first?.results["toolu_1"], .outcomeUnknown(idempotencyKey: "s/2/toolu_1"))
+        XCTAssertEqual(recovered.effectsNeedingAttention.map(\.call.id), ["toolu_1"])
+        XCTAssertEqual(WireFormat.violations(in: recovered.wireMessages), [])
+    }
+
+    /// Driven through a real session: the app dies while a side-effecting tool is still preparing (before commit).
+    /// Recovery must not claim "no effect", and the call must reach the app's reconciliation list.
+    func testRunningSideEffectAtTerminationIsRecoveredCautiouslyAndNeedsAttention() async throws {
+        let store = InMemoryTranscriptStore()
+        let preparing = TestSignal()
+        let model = ClosureModel { request, continuation in
+            if request.iterationIndex == 0, request.latestPrompt == "go" {
+                continuation.yield(.toolUse(ToolCall(id: "a", name: "send")))
+            }
+        }
+        let send = ClosureTool(name: "send", effect: .sideEffecting) { _, context in
+            preparing.fire()
+            await TestSignal().waitIgnoringCancellation()  // the app dies here
+            try context.commit()
+            return "sent"
+        }
+        let session = session(model, tools: [send], store: store)
+        try await session.send("go")
+        await eventually { preparing.isFired }
+        await eventually { await store.latest?.turns.first?.iterations.first?.dispatched["a"] != nil }
+        guard let checkpoint = await store.latest else { return XCTFail("no checkpoint") }
+        let recovered = checkpoint.recoveringUnfinishedTurns()
+        guard case .skipped(let reason)? = recovered.turns.first?.iterations.first?.results["a"] else {
+            return XCTFail("expected .skipped")
+        }
+        XCTAssertFalse(reason.contains("no effect"), reason)
+        XCTAssertTrue(reason.contains("s/1/a"), reason)
+        XCTAssertEqual(recovered.effectsNeedingAttention.map(\.call.id), ["a"])
+    }
+
+    /// After a retry with a key succeeds, the key is closed: a later, different request echoing it gets a fresh key.
+    func testRetryKeyClosesOnceTheRetrySucceeds() async throws {
+        let keys = Mutex<[String]>([])
+        let started = TestSignal()
+        let model = ClosureModel { request, continuation in
+            guard request.iterationIndex == 0 else { return }
+            let echo = #"{"idempotency_key":"s/1/t1"}"#
+            switch request.latestPrompt {
+            case "hold": continuation.yield(.toolUse(ToolCall(id: "t1", name: "hold")))
+            case "retry": continuation.yield(.toolUse(ToolCall(id: "t2", name: "hold", input: echo)))
+            default: continuation.yield(.toolUse(ToolCall(id: "t3", name: "hold", input: echo)))
+            }
+        }
+        let hold = ClosureTool(name: "hold", effect: .idempotent) { call, context in
+            keys.withLock { $0.append(context.idempotencyKey) }
+            if call.id == "t1" {
+                started.fire()
+                try await TestSignal().wait()
+            }
+            return "held"
+        }
+        let session = session(model, tools: [hold])
+        let first = try await session.send("hold")
+        await eventually { started.isFired }
+        await session.stop(first.id)
+        _ = await first.outcome
+        _ = await (try await session.send("retry")).outcome
+        _ = await (try await session.send("another table")).outcome
+        XCTAssertEqual(keys.withLock { $0 }, ["s/1/t1", "s/1/t1", "s/3/t3"])
     }
 
     // MARK: - Helpers

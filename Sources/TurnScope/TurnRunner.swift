@@ -45,6 +45,7 @@ struct TurnRunner: Sendable {
             for call in iteration.toolCalls where iteration.results[call.id] == nil {
                 iteration.results[call.id] = .skipped(reason: "the turn failed before this tool ran (\(toolReason ?? reason)).")
             }
+            iteration.failed = true
             record.iterations.append(iteration)
             return ended(.failed(reason))
         }
@@ -77,7 +78,7 @@ struct TurnRunner: Sendable {
                             return failed("model requested more than \(maxToolCallsPerIteration) tools in one response", iteration)
                         }
                         guard usedToolUseIDs.insert(call.id).inserted else {
-                            return failed("model reused tool_use id \(call.id)", iteration)
+                            return failed("model reused tool_use id \(call.id.prefix(64))", iteration)
                         }
                         characters = characters.addingSaturating(call.input.count)
                             .addingSaturating(call.name.count).addingSaturating(call.id.count)
@@ -98,8 +99,8 @@ struct TurnRunner: Sendable {
                     return ended(stopped)
                 }
                 // The error's description stays in the turn outcome only; tool results get a fixed reason,
-            // because transport errors can carry URLs or tokens.
-            return failed("model stream failed: \(error)", iteration, toolReason: "the model response failed")
+                // because transport errors can carry URLs or tokens.
+                return failed("model stream failed: \(error)", iteration, toolReason: "the model response failed")
             }
 
             if !sawEnd {
@@ -122,9 +123,9 @@ struct TurnRunner: Sendable {
                     events.yield(.toolFinished(call, outcome))
                     continue
                 }
-                let retryable = history.retryableKeys.merging(
-                    record.iterations.reduce(into: [:]) { $0.merge($1.retryableKeys) { _, later in later } }
-                ) { _, later in later }
+                var turnSoFar = record
+                turnSoFar.iterations.append(iteration)
+                let retryable = Transcript.retryableKeys(in: history.turns + [turnSoFar])
                 let key = IdempotencyKey.resolve(sessionID: sessionID, turn: id, call: call, retryable: retryable)
                 iteration.dispatched[call.id] = key
                 iteration.dispatchedEffects[call.id] = tool.effect

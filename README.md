@@ -11,7 +11,7 @@
 
 A user taps Stop while the agent is halfway through "book a table and invite the team". Three things can go wrong, and the obvious implementation gets all three wrong:
 
-1. **The session dies with the turn.** If Stop cancels the task the agent loop runs in, that task stays cancelled forever: in Swift today, `Task.isCancelled` never goes back to `false`, so the next prompt starts already cancelled. [SE-0568 (task cancellation scopes)](https://forums.swift.org/t/se-0568-task-cancellation-scopes/90920), in review since 19 Nov 2026 (extended to 8 Dec), exists because of exactly this.
+1. **The session dies with the turn.** If Stop cancels the task the agent loop runs in, that task stays cancelled forever: in Swift today, `Task.isCancelled` never goes back to `false`, so the next prompt starts already cancelled. [SE-0568 (task cancellation scopes)](https://forums.swift.org/t/se-0568-task-cancellation-scopes/90920), reviewed November–December 2026, exists because of exactly this.
 2. **An irreversible tool is cancelled at the wrong moment.** Cancelling an email send *after* it reached the mail server does not un-send it. It only means the app and the model no longer know whether it went out. Child-task cancellation and a plain `withDeadline` both cancel regardless of that moment.
 3. **The next request is rejected.** The Claude Messages API requires every assistant `tool_use` block to be answered by a `tool_result` block at the start of the next user message. A Stop that drops the unfinished tool calls makes the *next* turn's request invalid, so the bug surfaces one turn after the tap that caused it.
 
@@ -56,7 +56,7 @@ sequenceDiagram
 | Turn | `TurnRunner` | Stream → tools → stream until the model stops asking for tools. Every exit path (completed, stopped, failed) returns a record with an outcome, and every tool call it received is answered: with its result, or as not run (`.notStarted` after a stop, `.skipped` after a failure). |
 | Tool | `ToolExecutor` + `CommitGate` | Tools run outside the turn's cancellation domain. A one-lock gate decides, race-free, whether a stop arrived before or after the tool's point of no return. |
 | History | `WireFormat` | Builds the next request from recorded turns, synthesizing a `tool_result` for every call, including calls that never ran, and validates it against the rules a stop most often breaks. |
-| Persistence | `TranscriptStore`, `AgentSession(…, restoring:)` | A checkpoint when each tool is dispatched, when it commits, when it finishes and when the turn ends. A non-blocking writer saves them; sequence numbers make sure an older snapshot never overwrites a newer one. Restoring after the app was killed words each unfinished call by what is known: committed → `.outcomeUnknown`; running idempotent → "may have written", with its key; running side-effecting → "check before retrying", because the commit may postdate the last saved checkpoint; running pure → "no effect". |
+| Persistence | `TranscriptStore`, `AgentSession(…, restoring:)` | A checkpoint when each tool is dispatched, when it commits, when it finishes and when the turn ends. A non-blocking writer saves them; sequence numbers make sure an older snapshot never overwrites a newer one. Restoring after the app was killed words each unfinished call by what is known: committed → `.outcomeUnknown`; running idempotent → "The request may have reached the server", with its key; running side-effecting → "check before retrying", because the commit may postdate the last saved checkpoint; running pure → "no effect". |
 
 ### Three tool classes, three meanings of "Stop"
 
@@ -76,7 +76,7 @@ Every tool declares a `ToolEffect`. Side-effecting tools must call `context.comm
 
 ### What a stop records
 
-The last iteration of a turn stopped right after `send_invites` committed (the full history is in the demo's *Next request* screenshot):
+The last iteration of a turn stopped right after `send_invites` committed (most of the full history is in the demo's *Next request* screenshot):
 
 ```text
 assistant  Sora Kitchen has 7:30 pm. Holding it and inviting the team.
@@ -115,7 +115,8 @@ Task { for await event in turn.events { render(event) } }   // .textDelta, .tool
 func stopTapped() { Task { await session.stop(turn.id) } }
 
 // After a stop: effects the app may need to surface or compensate.
-let attention = await session.transcript.effectsNeedingAttention   // completedAfterStop + outcomeUnknown
+let attention = await session.transcript.effectsNeedingAttention
+// completedAfterStop, outcomeUnknown, and writes that were running when the app was terminated
 ```
 
 Your `ModelClient` wraps the real streaming request. It yields `.end` when the response is complete (`message_stop`), and ending iteration of its stream must abort the HTTP request. `ScriptedModel` is the deterministic implementation the tests and the demo use. A sketch of the two contract points against the Messages API's server-sent events. It is **not compiled or tested**, and it omits request building and tool-input JSON accumulation:
@@ -159,7 +160,7 @@ struct MessagesClient: ModelClient {
 - **One `Task` per turn instead of one long-lived loop task.** The loop is simpler and is what most first implementations do; it is also the design that cannot recover from Stop (see the tests below). The cost of per-turn tasks is that ordering must be enforced explicitly: each turn awaits the previous turn's task before it reads the transcript.
 - **A commit gate instead of `withDeadline` around each tool.** A deadline that cancels unconditionally is right for pure tools and wrong for side-effecting ones. The gate makes the deadline commit-aware with one extra call in the tool.
 - **No automatic compensation.** Undoing a committed effect (a refund, an "unsend") is a product decision, and often impossible. The library records `completedAfterStop`, tells the model, and lists such calls in `effectsNeedingAttention` so the app can offer an undo. Auto-compensation was rejected because it would hide a real effect behind a second, possibly failing one.
-- **Return immediately on a pre-commit stop.** Stop latency is bounded by the gate, not by the slowest tool's cancellation handling. The price: the abandoned tool task keeps running until it observes cancellation (see limits).
+- **Return immediately on a pre-commit stop.** Stop latency is bounded by the gate, not by the slowest tool's cancellation handling. The price is that the cancelled tool task keeps running until it observes cancellation (see the limits below).
 - **Serialized turns.** A superseding prompt waits for the stopped turn to drain (at most `postCommitGrace` once a committed tool is involved). Running them concurrently would let the new turn read a transcript missing the old turn's tool results.
 - **Checkpoints are fire-and-forget, newest wins.** Awaiting the store in the turn would let a slow disk delay Stop. The writer saves one checkpoint at a time and always writes the newest pending one next, so the store never moves backwards.
 
@@ -167,39 +168,40 @@ struct MessagesClient: ModelClient {
 
 - **SE-0568 and SE-0526's `withDeadline` are not used.** Neither is available in the toolchains this was built with. Per-turn cancellation domains come from unstructured tasks; commit-aware deadlines come from the executor's supervisor.
 - **The gate is a contract, not enforcement.** A side-effecting tool that performs its effect *before* calling `commit()` defeats it. The executor does catch a side-effecting tool that returns success without ever committing, and reports it as a contract violation.
-- **Abandoned tools are not bounded.** A tool cancelled before commit, or reported `.outcomeUnknown` after the grace period, keeps running until it observes cancellation, which may be never. Such tasks are neither counted nor limited, and a late result is not delivered. Reconcile with the idempotency key.
+- **Abandoned tools are not bounded.** A tool cancelled before commit keeps running until it observes cancellation, which may be never. A tool reported `.outcomeUnknown` is never cancelled at all (it had committed), so it runs until it finishes on its own. These tasks are neither counted nor limited, and a late result is not delivered. Reconcile with the idempotency key.
 - **Checkpoints are only as durable as your store.** Each checkpoint is submitted at its moment but saved asynchronously. If the process dies before the store writes the commit checkpoint, the last saved one shows the call as merely running, which is why recovery words a running side-effecting call as "check before retrying", never "no effect". Only an in-memory store ships.
 - **Tools in one response run sequentially**, in the order the model requested them.
 - **No real network client ships here.** `ModelClient` is the seam; the package includes `ScriptedModel` only. `WireFormat` mirrors the Messages API's block shapes and its tool-result rules; it does not serialize JSON or check the rest of the API's schema.
+- **Failed responses are marked.** If the turn fails mid-response (a transport error or a limit), the partial text is kept and sent with "[Response failed before it finished.]".
 - **Error text is redacted by default.** `AgentTool.describe(_:)` reports only the error's type unless a tool overrides it. A model-stream error's full description is recorded only in `TurnOutcome.failed`, which is persisted but never sent to the model. Calls that the failed response had requested are answered with a fixed reason ("the model response failed").
-- **Idempotency is only as good as the backend.** The library hands the same key to a retry; deduplication happens only if the tool sends the key and its backend honours it. A model that echoes an eligible key for the same tool but a genuinely *different* request (another table, another recipient) would get that request deduplicated away. Keys are scoped to calls with an uncertain outcome to make that unlikely, but they are not bound to the request's content.
+- **Idempotency is only as good as the backend.** The library hands the same key to a retry; deduplication happens only if the tool sends the key and its backend honours it. A model that echoes an eligible key for the same tool but a genuinely *different* request (another table, another recipient) would get that request deduplicated away. A key is accepted only while it is open: from the result that handed it out until a call that used it ends with a definite outcome. That makes such a mix-up unlikely, but keys are not bound to the request's content.
 - **Bounded, with defaults:** per response at most 100,000 characters (text plus each tool call's id, name and input) and 16 tool calls; 8 responses per turn; tool output cut to 20,000 characters; 50 retained turns; a 120 s turn deadline; a 2 s post-commit grace. Every setting is clamped to a stated range (see `AgentSession.Configuration`).
 - **Toolchains:** built and tested with Xcode 27.2 / Swift 6.4.2 locally, and with the default Xcode of GitHub's `macos-26` runner in CI. Older toolchains are untested.
 
 ## Tests that would fail against a broken implementation
 
-`swift test` runs 91 XCTest tests: 78 in `TurnScopeTests` and 13 in `TurnScopeUITests`. The claims above rest on these:
+`swift test` runs 95 XCTest tests: 82 in `TurnScopeTests` and 13 in `TurnScopeUITests`. The claims above rest on these:
 
 - **Stop then send again.** `testStoppingATurnLeavesTheSessionAndTheCallerUsableForTheNextTurn` stops turn 1 and sends turn 2. `testTheSameCheckFailsForASessionThatStopsByCancellingItsOwnLoop` runs the same check against a deliberately broken session that cancels its own loop task, and asserts that it fails.
 - **The validator catches the bug.** `testValidatorCatchesTheNaiveStopThatDropsUnfinishedToolCalls` removes one synthesized `tool_result` and asserts that the validator reports it.
 - **Real effects, not reported outcomes.** The stop-before-commit and stop-after-commit executor tests count the effects that actually happened.
 - **The stop-vs-commit race.** `testRacingStopAgainstCommitAlwaysReportsWhatReallyHappened` holds the tool at its commit point and releases it at the same moment as the stop, 200 times, alternating the order. It asserts that every reported outcome matches the effect count, and that both orders actually occurred.
 - **First stop reason wins.** `testFirstStopReasonWinsOverADeadlineThatFiresLater` keeps the turn alive so the deadline really fires after Stop. A last-writer-wins flag would fail it.
-- **Retries reuse the key, and only when they should.** `testRetryThatEchoesTheIdempotencyKeyReachesTheToolWithTheSameKey`, and `testEchoedKeyIsIgnoredForADifferentToolOrASettledCall`.
-- **Crash recovery, through a real session.** `testCheckpointAtCommitRecoversAsOutcomeUnknownAfterTheAppIsTerminated` restores from the checkpoint taken at the commit moment. `testCheckpointAtDispatchRecoversAnInFlightIdempotentCallWithItsKey` restores while an idempotent call is still running, then retries it with the recovered key.
+- **Retries reuse the key, and only when they should.** `testRetryThatEchoesTheIdempotencyKeyReachesTheToolWithTheSameKey`, `testEchoedKeyIsIgnoredForADifferentToolOrASettledCall`, and `testRetryKeyClosesOnceTheRetrySucceeds`.
+- **Crash recovery, through a real session.** `testCheckpointAtCommitRecoversAsOutcomeUnknownAfterTheAppIsTerminated` restores from the checkpoint taken at the commit moment. `testCheckpointAtDispatchRecoversAnInFlightIdempotentCallWithItsKey` restores while an idempotent call is still running, then retries it with the recovered key. `testRunningSideEffectAtTerminationIsRecoveredCautiouslyAndNeedsAttention` does the same for a side effect that was still preparing. `testCheckpointWrittenByV2_0_1StillRestores` decodes a checkpoint produced by v2.0.1's code.
 - **No secrets in tool results, and truthful stop reasons.** `testModelStreamErrorTextNeverReachesTheModel` and `testDeadlineStopIsDescribedAsTheTimeLimitNotTheUser`.
 - **Checkpoint ordering.** `testCheckpointWriterDropsASnapshotOlderThanOneAlreadyAccepted`.
 - **No trap on huge durations.** `testSystemClockClampsDurationsThatWouldTrap` lets the sleep actually start before cancelling it. Removing the clamp makes it crash.
-- **Deadlines and grace periods.** These run on a manual clock and assert that nothing fires one millisecond early.
+- **Deadlines and grace periods.** These run on a manual clock and assert that nothing fires one millisecond early. This includes a deadline that passes after commit with no stop, which then waits exactly the grace period before reporting `.outcomeUnknown`.
 - **Demo scenarios.** `ConsoleScenarioTests` drives the demo's view model through every launch-argument scenario.
 
 ## Verification
 
-What was verified for v2.1.0, and how:
+What was verified for v2.1.1, and how:
 
 - **Locally** (Xcode 27.2, Swift 6.4.2, macOS 27.2):
   - `rm -rf .build && swift build -Xswiftc -warnings-as-errors`: 0 warnings, 0 errors.
-  - `swift test -Xswiftc -warnings-as-errors`: 91 tests, 0 failures, three consecutive runs.
+  - `swift test -Xswiftc -warnings-as-errors`: 95 tests, 0 failures, three consecutive runs.
   - `xcodebuild -scheme TurnScope-Package -destination 'generic/platform=iOS Simulator' build`: succeeded.
 - **Mutation checks.** These were run on scratch copies and not shipped. Dropping the synthesized `tool_result`s, treating every stop as pre-commit, and removing `SystemTurnClock`'s clamp each make tests fail or crash.
 - **CI** (the badge above; history on the Actions tab). On every push to `main`, the `macos-26` runner runs `swift build` and `swift test` with warnings as errors, and builds the package for the generic iOS Simulator destination.
@@ -210,7 +212,7 @@ What was verified for v2.1.0, and how:
 Swift 6 language mode (`swift-tools-version: 6.0`), iOS 18+ / macOS 15+ (for `Synchronization.Mutex`).
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/agent-turn-cancellation-kit.git", from: "2.1.0")
+.package(url: "https://github.com/rajatslakhina/agent-turn-cancellation-kit.git", from: "2.1.1")
 ```
 
 ## License

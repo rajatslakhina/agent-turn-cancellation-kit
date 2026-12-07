@@ -147,6 +147,32 @@ final class ToolExecutorTests: XCTestCase {
         XCTAssertEqual(effects.count, 0)
     }
 
+    /// The deadline passes after commit: the executor must keep waiting for the full grace period (and no
+    /// longer), then report `.outcomeUnknown`, even though nobody tapped Stop.
+    func testDeadlineAfterCommitWaitsExactlyTheGraceThenReportsOutcomeUnknown() async {
+        let clock = ManualClock()
+        let committed = TestSignal()
+        let never = TestSignal()
+        let tool = ClosureTool(name: "t", effect: .sideEffecting, deadline: .seconds(1)) { _, context in
+            try context.commit()
+            await never.waitIgnoringCancellation()
+            return "sent"
+        }
+        let task = start(tool, clock: clock, grace: .seconds(5), onCommit: { committed.fire() })
+        let completion = Completion(of: task)
+        await eventually { committed.isFired }
+        await eventually { clock.sleeperCount == 1 }   // the tool deadline
+        clock.advance(by: .seconds(1))                 // deadline passes after commit
+        await eventually { clock.sleeperCount == 1 }   // ... and the grace timer has replaced it
+        clock.advance(by: .milliseconds(4_999))
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(completion.isDone, "must wait the whole grace period after the deadline")
+        clock.advance(by: .milliseconds(1))
+        let outcome = await task.value
+        XCTAssertEqual(outcome, .outcomeUnknown(idempotencyKey: key))
+        never.fire()
+    }
+
     func testCommittedToolFinishingAfterItsDeadlineButWithinGraceSucceeds() async {
         let clock = ManualClock()
         let committed = TestSignal()
@@ -157,10 +183,13 @@ final class ToolExecutorTests: XCTestCase {
             return "sent"
         }
         let task = start(tool, clock: clock, grace: .seconds(5), onCommit: { committed.fire() })
+        let completion = Completion(of: task)
         await eventually { committed.isFired }
         await eventually { clock.sleeperCount == 1 }
-        clock.advance(by: .seconds(1))           // deadline passes after commit: grace timer starts
-        await eventually { clock.sleeperCount == 1 }
+        clock.advance(by: .seconds(1))
+        clock.advance(by: .milliseconds(4_000))        // well inside the grace period
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(completion.isDone, "a committed tool is not abandoned at its deadline")
         finish.fire()
         let outcome = await task.value
         XCTAssertEqual(outcome, .succeeded("sent"))

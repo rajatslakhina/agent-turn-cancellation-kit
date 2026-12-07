@@ -201,6 +201,15 @@ public enum ToolOutcome: Sendable, Codable, Equatable {
         }
     }
 
+    /// Whether the effect is settled: it happened (`succeeded`, `completedAfterStop`) or provably didn't.
+    /// `failed` is not definite: a tool can fail after a partial write.
+    var isDefinite: Bool {
+        switch self {
+        case .succeeded, .completedAfterStop, .abandonedBeforeCommit, .discarded, .timedOut(nil): return true
+        default: return false
+        }
+    }
+
     /// The idempotency key this outcome hands to the model for a retry, if any.
     var retryKey: String? {
         switch self {

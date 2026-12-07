@@ -206,7 +206,10 @@ private struct OutcomeBadge: View {
     private var label: String {
         switch outcome {
         case .completed: return "COMPLETED"
-        case .stopped(let reason): return "STOPPED · \(reason.rawValue)"
+        case .stopped(.userStopped): return "STOPPED BY USER"
+        case .stopped(.superseded): return "REPLACED BY NEW MESSAGE"
+        case .stopped(.turnDeadline): return "STOPPED · TIME LIMIT"
+        case .stopped(.sessionClosed): return "STOPPED · SESSION CLOSED"
         case .failed: return "FAILED"
         case nil: return stopReason == nil ? (isRunning ? "RUNNING" : "QUEUED") : "STOPPING…"
         }
