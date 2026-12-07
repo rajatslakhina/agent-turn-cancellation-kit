@@ -20,22 +20,20 @@ public struct Transcript: Sendable, Codable, Equatable {
     /// The Messages-API-shaped history the next request would carry.
     public var wireMessages: [WireMessage] { WireFormat.messages(for: turns) }
 
-    /// Real-world effects an app may need to surface, reconcile or compensate: calls that completed after a
-    /// stop, calls whose outcome is unknown, and writing calls (idempotent or side-effecting) that were still
-    /// running when the app was terminated, as recovered by `recoveringUnfinishedTurns()`.
+    /// Real-world effects an app may need to surface, reconcile or compensate. One rule: a call that completed
+    /// after a stop, or any call whose result handed the model a retry key because its effect is uncertain
+    /// (interrupted, timed out with a key, unknown, failed after commit or while writing idempotently, or still
+    /// running when the app was terminated).
     public var effectsNeedingAttention: [EffectNeedingAttention] {
         turns.flatMap { turn in
             turn.iterations.flatMap { iteration in
                 iteration.toolCalls.compactMap { call -> EffectNeedingAttention? in
                     let outcome = iteration.outcome(for: call)
-                    switch outcome {
-                    case .completedAfterStop, .outcomeUnknown:
+                    if case .completedAfterStop = outcome {
                         return EffectNeedingAttention(turn: turn.id, call: call, outcome: outcome)
-                    case .skipped where iteration.wasRunningWrite(call):
-                        return EffectNeedingAttention(turn: turn.id, call: call, outcome: outcome)
-                    default:
-                        return nil
                     }
+                    return iteration.handsOutRetryKey(for: call)
+                        ? EffectNeedingAttention(turn: turn.id, call: call, outcome: outcome) : nil
                 }
             }
         }
@@ -139,8 +137,9 @@ public struct IterationRecord: Sendable, Codable, Equatable {
     public internal(set) var dispatched: [String: String] = [:]
     /// The effect class of each dispatched call, so recovery can word an unfinished call honestly.
     public internal(set) var dispatchedEffects: [String: ToolEffect] = [:]
-    /// Calls that passed their point of no return while still running. Set in the checkpoint written at the
-    /// commit moment; `Transcript.recoveringUnfinishedTurns()` turns such a call into `.outcomeUnknown`.
+    /// Calls that passed their point of no return. Set in the checkpoint written at the commit moment and kept
+    /// when the call finishes. For a call with no result (a checkpoint taken mid-call),
+    /// `Transcript.recoveringUnfinishedTurns()` turns it into `.outcomeUnknown`.
     public internal(set) var committed: Set<String> = []
 
     public init(
@@ -163,10 +162,14 @@ public struct IterationRecord: Sendable, Codable, Equatable {
     }
 
     /// Whether this call's result handed the model an idempotency key for a retry: an outcome that carries
-    /// its key, or a writing call recovered after the app was terminated mid-call.
+    /// its key, a failure after commit or of an idempotent write (whose text carries the key), or a writing
+    /// call recovered after the app was terminated mid-call.
     func handsOutRetryKey(for call: ToolCall) -> Bool {
         guard let key = dispatched[call.id], let outcome = results[call.id] else { return false }
         if outcome.retryKey == key { return true }
+        if case .failed = outcome, committed.contains(call.id) || dispatchedEffects[call.id] == .idempotent {
+            return true
+        }
         return wasRunningWrite(call)
     }
 

@@ -1,9 +1,18 @@
+import Synchronization
+
 /// Where a turn sends in-progress records. `reserve` hands out increasing sequence numbers; the writer
 /// drops a record whose number is lower than one it already accepted, so a snapshot built early but
 /// submitted late (a commit callback on a stalled thread) can never overwrite a newer one.
 struct CheckpointSink: Sendable {
     let reserve: @Sendable () -> UInt64
     let submit: @Sendable (TurnRecord, UInt64) -> Void
+}
+
+/// Set once from the commit callback (on the tool's thread), read after the tool finishes.
+final class CommitFlag: Sendable {
+    private let value = Mutex(false)
+    func set() { value.withLock { $0 = true } }
+    var isSet: Bool { value.withLock { $0 } }
 }
 
 /// Runs one turn: stream → tools → stream … until the model stops asking for tools.
@@ -144,10 +153,13 @@ struct TurnRunner: Sendable {
                 committedSnapshot.iterations.append(committedIteration)
                 let snapshot = committedSnapshot
                 let commitSequence = checkpoint.reserve()
+                let didCommit = CommitFlag()
                 let outcome = await executor.execute(call, tool: tool, idempotencyKey: key) {
+                    didCommit.set()
                     events.yield(.toolCommitted(call))
                     checkpoint.submit(snapshot, commitSequence)
                 }
+                if didCommit.isSet { iteration.committed.insert(call.id) }
                 let recorded = outcome.truncated(to: maxToolResultCharacters)
                 iteration.results[call.id] = recorded
                 events.yield(.toolFinished(call, recorded))

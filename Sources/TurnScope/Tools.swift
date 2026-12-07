@@ -53,8 +53,9 @@ public struct ToolContext: Sendable {
     ///
     /// By default it is `<session id>/<turn number>/<tool_use id>`. When the model retries a call, it
     /// passes the original key back as `"idempotency_key"` in the tool input (every "may have reached the
-    /// server" `tool_result` tells it to), and the retry gets the *same* key. Only keys from this
-    /// session are accepted, so a model cannot collide with another session's writes. Tools that want
+    /// server" `tool_result` tells it to), and the retry gets the *same* key. An echoed key is accepted only
+    /// if this session issued it to an earlier call of the same tool whose outcome was uncertain, and no call
+    /// using it has since ended with a definite outcome; otherwise the call gets a fresh key. Tools that want
     /// deduplicated retries should declare an optional `idempotency_key` string in their input schema.
     public let idempotencyKey: String
     let gate: CommitGate

@@ -764,7 +764,8 @@ final class AgentSessionTests: XCTestCase {
         let restored = AgentSession(id: "s", model: model, tools: [], restoring: decoded)
         let recovered = await restored.transcript
         XCTAssertEqual(recovered.turns.last?.iterations.first?.results["toolu_1"], .outcomeUnknown(idempotencyKey: "s/2/toolu_1"))
-        XCTAssertEqual(recovered.effectsNeedingAttention.map(\.call.id), ["toolu_1"])
+        XCTAssertEqual(recovered.effectsNeedingAttention.map(\.call.id), ["toolu_2", "toolu_1"],
+                       "the interrupted hold and the committed send are both uncertain")
         XCTAssertEqual(WireFormat.violations(in: recovered.wireMessages), [])
     }
 
@@ -789,13 +790,72 @@ final class AgentSessionTests: XCTestCase {
         await eventually { preparing.isFired }
         await eventually { await store.latest?.turns.first?.iterations.first?.dispatched["a"] != nil }
         guard let checkpoint = await store.latest else { return XCTFail("no checkpoint") }
-        let recovered = checkpoint.recoveringUnfinishedTurns()
+        // "Relaunch" from that checkpoint, then retry with the recovered key.
+        let keys = Mutex<[String]>([])
+        let retryModel = ClosureModel { request, continuation in
+            guard request.iterationIndex == 0 else { return }
+            continuation.yield(.toolUse(ToolCall(id: "b", name: "send", input: #"{"idempotency_key":"s/1/a"}"#)))
+        }
+        let retrySend = ClosureTool(name: "send", effect: .sideEffecting) { _, context in
+            keys.withLock { $0.append(context.idempotencyKey) }
+            try context.commit()
+            return "sent"
+        }
+        let restored = AgentSession(id: "s", model: retryModel, tools: [retrySend], restoring: checkpoint)
+        let recovered = await restored.transcript
         guard case .skipped(let reason)? = recovered.turns.first?.iterations.first?.results["a"] else {
             return XCTFail("expected .skipped")
         }
         XCTAssertFalse(reason.contains("no effect"), reason)
         XCTAssertTrue(reason.contains("s/1/a"), reason)
         XCTAssertEqual(recovered.effectsNeedingAttention.map(\.call.id), ["a"])
+        _ = await (try await restored.send("retry")).outcome
+        XCTAssertEqual(keys.withLock { $0 }, ["s/1/a"])
+    }
+
+    /// The commonest uncertain case: the send went out, then the tool threw (a network error after the write).
+    /// The model must get the key, the retry must reuse it, and the app must see the call in its attention list.
+    func testWriteThatFailsAfterCommitHandsOutItsKeyAndNeedsAttention() async throws {
+        struct Dropped: Error {}
+        let keys = Mutex<[String]>([])
+        let model = ClosureModel { request, continuation in
+            guard request.iterationIndex == 0 else { return }
+            if request.latestPrompt == "send" {
+                continuation.yield(.toolUse(ToolCall(id: "t1", name: "send")))
+            } else {
+                continuation.yield(.toolUse(ToolCall(id: "t2", name: "send", input: #"{"idempotency_key":"s/1/t1"}"#)))
+            }
+        }
+        let send = ClosureTool(name: "send", effect: .sideEffecting) { call, context in
+            keys.withLock { $0.append(context.idempotencyKey) }
+            try context.commit()
+            if call.id == "t1" { throw Dropped() }
+            return "sent"
+        }
+        let session = session(model, tools: [send])
+        _ = await (try await session.send("send")).outcome
+        let transcript = await session.transcript
+        guard case .failed(let message)? = transcript.turns.first?.iterations.first?.results["t1"] else {
+            return XCTFail("expected .failed")
+        }
+        XCTAssertTrue(message.contains(#""idempotency_key": "s/1/t1""#), message)
+        XCTAssertEqual(transcript.effectsNeedingAttention.map(\.call.id), ["t1"])
+        _ = await (try await session.send("retry")).outcome
+        XCTAssertEqual(keys.withLock { $0 }, ["s/1/t1", "s/1/t1"])
+        let after = await session.transcript.effectsNeedingAttention.map(\.call.id)
+        XCTAssertEqual(after, ["t1"], "the original call still needs reconciling; the successful retry does not")
+    }
+
+    func testReusedToolUseIDIsQuotedAtMost64Characters() async throws {
+        let longID = String(repeating: "z", count: 5_000)
+        let model = ClosureModel { request, continuation in
+            if request.iterationIndex == 0 { continuation.yield(.toolUse(ToolCall(id: longID, name: "search"))) }
+        }
+        let search = ClosureTool(name: "search", effect: .pure) { _, _ in "ok" }
+        let session = session(model, tools: [search]) { $0.maxCharactersPerIteration = 1_000_000 }
+        _ = await (try await session.send("one")).outcome
+        let outcome = await (try await session.send("two")).outcome
+        XCTAssertEqual(outcome, .failed("model reused tool_use id " + String(repeating: "z", count: 64)))
     }
 
     /// After a retry with a key succeeds, the key is closed: a later, different request echoing it gets a fresh key.

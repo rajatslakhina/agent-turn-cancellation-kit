@@ -97,7 +97,8 @@ struct ToolExecutor: Sendable {
         for await event in events {
             switch event {
             case .workFinished(let result):
-                return classify(result, gate: gate.current, stopRequested: stopRequested, tool: tool)
+                return classify(result, gate: gate.current, stopRequested: stopRequested, tool: tool,
+                                idempotencyKey: context.idempotencyKey)
 
             case .stopRequested:
                 stopRequested = true
@@ -136,7 +137,8 @@ struct ToolExecutor: Sendable {
         _ result: Result<String, any Error>,
         gate: CommitGate.State,
         stopRequested: Bool,
-        tool: any AgentTool
+        tool: any AgentTool,
+        idempotencyKey: String
     ) -> ToolOutcome {
         switch result {
         case .success(let output):
@@ -149,10 +151,17 @@ struct ToolExecutor: Sendable {
             }
             return .succeeded(output)
         case .failure(let error):
+            // Capped so the retry instruction appended below survives the transcript's output truncation.
+            let description = String(tool.describe(error).prefix(2_000))
             if gate == .committed {
-                return .failed("failed after its point of no return; the effect may be partial: \(tool.describe(error))")
+                return .failed("failed after its point of no return; the effect may be partial: \(description). "
+                    + IdempotencyKey.retryInstruction(idempotencyKey))
             }
-            return .failed(tool.describe(error))
+            if tool.effect == .idempotent {
+                return .failed("\(description). It may have written before failing. "
+                    + IdempotencyKey.retryInstruction(idempotencyKey))
+            }
+            return .failed(description)
         }
     }
 }

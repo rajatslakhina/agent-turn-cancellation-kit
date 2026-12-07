@@ -209,14 +209,23 @@ final class ToolExecutorTests: XCTestCase {
             throw Boom()
         }
         let outcome = await start(tool).value
-        XCTAssertEqual(outcome, .failed("failed after its point of no return; the effect may be partial: the tool failed (Boom)"))
+        XCTAssertEqual(outcome, .failed("failed after its point of no return; the effect may be partial: the tool failed (Boom). "
+            + #"To retry safely, call the tool again with "idempotency_key": "s/1/toolu_1" in its input."#))
     }
 
     func testToolErrorBeforeCommitIsAPlainFailure() async {
         struct Boom: Error {}
-        let tool = ClosureTool(name: "t", effect: .idempotent) { _, _ in throw Boom() }
+        let tool = ClosureTool(name: "t", effect: .pure) { _, _ in throw Boom() }
         let outcome = await start(tool).value
         XCTAssertEqual(outcome, .failed("the tool failed (Boom)"))
+    }
+
+    func testIdempotentToolErrorCarriesItsRetryKey() async {
+        struct Boom: Error {}
+        let tool = ClosureTool(name: "t", effect: .idempotent) { _, _ in throw Boom() }
+        let outcome = await start(tool).value
+        XCTAssertEqual(outcome, .failed("the tool failed (Boom). It may have written before failing. "
+            + #"To retry safely, call the tool again with "idempotency_key": "s/1/toolu_1" in its input."#))
     }
 
     func testToolCanChooseWhatTheModelSeesForItsErrors() async {
