@@ -294,7 +294,7 @@ private struct NextRequestPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if messages.isEmpty {
-                Text("No turns yet. After a turn ends, this shows the exact history the next request carries.")
+                Text("No turns yet. After a turn ends, this shows every message and block the next request carries.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
@@ -326,7 +326,7 @@ private struct NextRequestPane: View {
     static func describe(_ block: WireBlock) -> String {
         switch block {
         case .text(let text): return "text: \(text)"
-        case .toolUse(let id, let name, _): return "tool_use \(id) \(name)"
+        case .toolUse(let id, let name, let input): return "tool_use \(id) \(name) \(input)"
         case .toolResult(let id, let content, let isError):
             return "tool_result \(id)\(isError ? " (is_error)" : ""): \(content)"
         }

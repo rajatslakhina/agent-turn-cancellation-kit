@@ -127,7 +127,7 @@ struct TurnRunner: Sendable {
                 // Calls not reached are recorded as `.notStarted` by `IterationRecord.outcome(for:)`.
                 if Task.isCancelled { break }
                 guard let tool = tools[call.name] else {
-                    let outcome = ToolOutcome.failed("unknown tool \(call.name)").truncated(to: maxToolResultCharacters)
+                    let outcome = ToolOutcome.failed("unknown tool \(call.name)").truncated(to: maxToolResultCharacters, retryKey: nil)
                     iteration.results[call.id] = outcome
                     events.yield(.toolFinished(call, outcome))
                     continue
@@ -160,7 +160,7 @@ struct TurnRunner: Sendable {
                     checkpoint.submit(snapshot, commitSequence)
                 }
                 if didCommit.isSet { iteration.committed.insert(call.id) }
-                let recorded = outcome.truncated(to: maxToolResultCharacters)
+                let recorded = outcome.truncated(to: maxToolResultCharacters, retryKey: key)
                 iteration.results[call.id] = recorded
                 events.yield(.toolFinished(call, recorded))
 

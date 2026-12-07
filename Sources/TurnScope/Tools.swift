@@ -63,8 +63,8 @@ public struct ToolContext: Sendable {
     /// Marks the point of no return. Call it immediately before the irreversible step.
     ///
     /// - Throws: `CancellationError` if the turn was stopped, or the tool's deadline passed, first.
-    ///   In that case the tool must not perform its effect, and the executor has already reported
-    ///   the call as having no effect.
+    ///   In that case the tool must not perform its effect, and the executor has already reported the
+    ///   call as stopped (for a side-effecting tool, as having no effect).
     /// - After it returns, the executor no longer cancels this call: a stop waits for it to finish
     ///   (up to the post-commit grace period) and reports `.completedAfterStop`.
     ///
@@ -75,8 +75,10 @@ public struct ToolContext: Sendable {
 /// Chooses the idempotency key for one call.
 ///
 /// A retry may reuse a key only if this session issued that key to an earlier call **of the same tool**
-/// whose outcome left its effect uncertain (interrupted, timed out with a key, unknown, or lost when the app
-/// was terminated). Those are exactly the results that hand the model a key. Any other echoed value is
+/// whose outcome left its effect uncertain, and no call using it is yet known to have taken effect. The
+/// results that hand the model a key are: `.interrupted`, `.timedOut` with a key, `.outcomeUnknown`, every
+/// `.failed` whose text ends with the retry instruction (an error after commit, an idempotent tool's error,
+/// a side-effecting contract violation), and writes recovered after the app was terminated mid-call. Any other echoed value is
 /// ignored and the call gets a fresh `<session>/<turn>/<tool_use id>` key, so a confused or prompt-injected
 /// model cannot make a new write look like a duplicate of an unrelated one.
 enum IdempotencyKey {
@@ -232,9 +234,11 @@ public enum ToolOutcome: Sendable, Codable, Equatable {
     }
 
     /// The same outcome with any tool-produced text cut to `limit` characters, so a tool cannot grow the
-    /// transcript (and every later request) without bound. A trailing retry instruction is library text, not
-    /// tool text: it is kept whole after the cut, so the model always receives the key it is told about.
-    func truncated(to limit: Int) -> ToolOutcome {
+    /// transcript (and every later request) without bound. A failure text that ends with the library's retry
+    /// instruction *for this call's key* keeps that instruction whole after the cut, so the model always
+    /// receives the key it is told about. Any other text, including tool text that merely imitates the
+    /// instruction, is cut like the rest.
+    func truncated(to limit: Int, retryKey: String?) -> ToolOutcome {
         func cut(_ text: String) -> String {
             guard text.count > limit else { return text }
             return String(text.prefix(limit)) + " … [truncated \(text.count - limit) characters]"
@@ -243,10 +247,11 @@ public enum ToolOutcome: Sendable, Codable, Equatable {
         case .succeeded(let output): return .succeeded(cut(output))
         case .completedAfterStop(let output): return .completedAfterStop(cut(output))
         case .failed(let message):
-            guard let instruction = message.range(of: IdempotencyKey.retryInstructionPrefix, options: .backwards) else {
+            guard let retryKey, message.hasSuffix(IdempotencyKey.retryInstruction(retryKey)) else {
                 return .failed(cut(message))
             }
-            return .failed(cut(String(message[..<instruction.lowerBound])) + String(message[instruction.lowerBound...]))
+            let instruction = IdempotencyKey.retryInstruction(retryKey)
+            return .failed(cut(String(message.dropLast(instruction.count))) + instruction)
         default: return self
         }
     }
